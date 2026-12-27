@@ -1,0 +1,12 @@
+- draft an outreach message
+- figure out how to manage outreach
+  - how to auto send messages for apartments we mark as interested
+  - routinely get summary of new responses
+- central system for marking listings as potential scam
+  - is the price questionable?
+  - duplicates from different accounts / realtors
+- update tenderloin definition (these are inclusive)
+  - south of geary
+  - north of turk
+  - east of larkin
+  - west of mason

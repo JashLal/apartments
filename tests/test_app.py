@@ -1,0 +1,284 @@
+import csv
+import io
+import json
+import threading
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from app import (
+    CSV_FIELDS,
+    DashboardHandler,
+    DashboardServer,
+    StatusTransitionError,
+    UnknownListingsError,
+    parse_listings_csv,
+)
+
+
+def listing(posting_id="1001", **values):
+    row = {field: "" for field in CSV_FIELDS}
+    row.update({"Posting ID": posting_id, "Title": "Test apartment"})
+    row.update(values)
+    return row
+
+
+def csv_bytes(rows, extra_fields=()):
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=list(CSV_FIELDS) + list(extra_fields))
+    writer.writeheader()
+    writer.writerows(rows)
+    return output.getvalue().encode("utf-8")
+
+
+class InMemoryStore:
+    """Store test double for HTTP and validation tests (MySQL is smoke-tested separately)."""
+
+    def __init__(self, rows):
+        self.rows = {}
+        for row in rows:
+            stored = dict(row)
+            stored.pop("Interested", None)
+            stored.setdefault("Status", "pending")
+            self.rows[stored["Posting ID"]] = stored
+
+    def health(self):
+        pass
+
+    def snapshot(self):
+        listings = [dict(self.rows[key]) for key in sorted(self.rows)]
+        return {
+            "count": len(listings),
+            "listings": listings,
+            "interestedIds": sorted(
+                row["Posting ID"] for row in listings if row["Status"] == "interested"
+            ),
+            "lastModified": "2026-12-25T00:00:00+00:00",
+        }
+
+    def update_status(self, changes):
+        updates = {change["postingId"]: change["status"] for change in changes}
+        unknown = sorted(set(updates) - set(self.rows))
+        if unknown:
+            raise UnknownListingsError("Unknown posting ID(s): " + ", ".join(unknown))
+        locked = sorted(
+            key for key in updates
+            if self.rows[key]["Status"] not in {"pending", "interested", "uninterested"}
+        )
+        if locked:
+            raise StatusTransitionError(
+                "Status must be pending, interested, or uninterested to change interest: " +
+                ", ".join(locked)
+            )
+        for posting_id, status in updates.items():
+            self.rows[posting_id]["Status"] = status
+
+    def bulk_upsert(self, rows):
+        existing = sum(row["Posting ID"] in self.rows for row in rows)
+        for row in rows:
+            posting_id = row["Posting ID"]
+            stored = dict(self.rows.get(posting_id, {}))
+            stored.update(row)
+            stored.setdefault("Status", "pending")
+            self.rows[posting_id] = stored
+        return {"imported": len(rows), "inserted": len(rows) - existing, "updated": existing}
+
+
+class CsvValidationTests(unittest.TestCase):
+    def test_parse_preserves_all_fields_and_multiline_values(self):
+        body = b"\xef\xbb\xbf" + csv_bytes([
+            listing("1001", Notes="Line one\nLine two", **{"Base rent": "$2,500"}),
+        ])
+        rows = parse_listings_csv(body)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Posting ID"], "1001")
+        self.assertEqual(rows[0]["Base rent"], "$2,500")
+        self.assertEqual(rows[0]["Notes"], "Line one\nLine two")
+
+    def test_legacy_interested_and_status_columns_are_ignored(self):
+        self.assertEqual(len(CSV_FIELDS), 27)
+        self.assertNotIn("Status", CSV_FIELDS)
+        body = csv_bytes(
+            [listing("1001", Interested="Y", Status="unavailable")],
+            extra_fields=("Interested", "Status"),
+        )
+        rows = parse_listings_csv(body)
+        self.assertNotIn("Interested", rows[0])
+        self.assertNotIn("Status", rows[0])
+
+    def test_parse_rejects_duplicate_ids_and_missing_columns(self):
+        with self.assertRaisesRegex(ValueError, "Duplicate Posting ID"):
+            parse_listings_csv(csv_bytes([listing("1001"), listing("1001")]))
+        with self.assertRaisesRegex(ValueError, "Missing CSV column"):
+            parse_listings_csv(b"Posting ID,Interested\n1001,Y\n")
+
+    def test_parse_rejects_empty_files_empty_ids_and_extra_values(self):
+        with self.assertRaisesRegex(ValueError, "at least one listing"):
+            parse_listings_csv(csv_bytes([]))
+        with self.assertRaisesRegex(ValueError, "empty Posting ID"):
+            parse_listings_csv(csv_bytes([listing("")]))
+
+        malformed = csv_bytes([listing("1001")]).decode("utf-8").splitlines()
+        malformed[1] += ",extra"
+        with self.assertRaisesRegex(ValueError, "too many values"):
+            parse_listings_csv("\n".join(malformed))
+
+    def test_request_validation_accepts_status_and_legacy_boolean(self):
+        validated = DashboardHandler._validate_changes({"changes": [
+            {"postingId": "1001", "status": "interested"},
+            {"postingId": "1002", "interested": False},
+        ]})
+        self.assertEqual(validated[0]["status"], "interested")
+        self.assertEqual(validated[1]["status"], "uninterested")
+
+    def test_request_validation_rejects_ambiguous_or_invalid_changes(self):
+        invalid_payloads = [
+            {},
+            {"changes": []},
+            {"changes": [{"postingId": "1001", "interested": "yes"}]},
+            {"changes": [{"postingId": "1001", "status": "pending"}]},
+            {"changes": [{"postingId": "1001", "status": "unavailable"}]},
+            {"changes": [{"postingId": "1001", "status": "interested", "interested": True}]},
+            {"changes": [{"postingId": "", "status": "interested"}]},
+            {"changes": [
+                {"postingId": "1001", "status": "interested"},
+                {"postingId": "1001", "status": "uninterested"},
+            ]},
+        ]
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                DashboardHandler._validate_changes(payload)
+
+
+class DashboardApiTests(unittest.TestCase):
+    def setUp(self):
+        self.store = InMemoryStore([
+            listing("2001", Notes="Unchanged"),
+            listing("2002", Status="interested"),
+        ])
+        self.server = DashboardServer(("127.0.0.1", 0), DashboardHandler, self.store)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base_url = "http://127.0.0.1:{}".format(self.server.server_address[1])
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def request(self, path, body, content_type):
+        return Request(
+            self.base_url + path,
+            data=body,
+            headers={"Content-Type": content_type},
+            method="POST",
+        )
+
+    def status_request(self, posting_id, status, path="/api/status"):
+        return self.request(
+            path,
+            json.dumps({"changes": [{"postingId": posting_id, "status": status}]}).encode("utf-8"),
+            "application/json",
+        )
+
+    def test_get_and_status_round_trip(self):
+        with urlopen(self.base_url + "/api/listings") as response:
+            initial = json.load(response)
+        self.assertEqual(initial["interestedIds"], ["2002"])
+        self.assertEqual(initial["listings"][0]["Status"], "pending")
+        self.assertNotIn("Interested", initial["listings"][0])
+
+        with urlopen(self.status_request("2001", "interested")) as response:
+            saved = json.load(response)
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["updated"], 1)
+        self.assertEqual(saved["interestedIds"], ["2001", "2002"])
+        self.assertEqual(saved["listings"][0]["Status"], "interested")
+        self.assertEqual(saved["listings"][0]["Notes"], "Unchanged")
+
+    def test_status_can_toggle_between_interested_and_uninterested(self):
+        with urlopen(self.status_request("2002", "uninterested")) as response:
+            saved = json.load(response)
+        self.assertEqual(saved["listings"][1]["Status"], "uninterested")
+        self.assertEqual(saved["interestedIds"], [])
+
+        with urlopen(self.status_request("2002", "interested")) as response:
+            saved = json.load(response)
+        self.assertEqual(saved["listings"][1]["Status"], "interested")
+        self.assertEqual(saved["interestedIds"], ["2002"])
+
+    def test_status_cannot_change_in_progress_or_unavailable(self):
+        for locked_status in ("in progress", "unavailable"):
+            with self.subTest(status=locked_status):
+                self.store.rows["2002"]["Status"] = locked_status
+                with self.assertRaises(HTTPError) as context:
+                    urlopen(self.status_request("2002", "interested"))
+                self.assertEqual(context.exception.code, 409)
+                self.assertIn("pending, interested, or uninterested", context.exception.read().decode())
+                self.assertEqual(self.store.rows["2002"]["Status"], locked_status)
+
+    def test_legacy_interested_endpoint_maps_to_status(self):
+        body = json.dumps({"changes": [{"postingId": "2001", "interested": False}]}).encode()
+        with urlopen(self.request("/api/interested", body, "application/json")) as response:
+            saved = json.load(response)
+        self.assertEqual(saved["listings"][0]["Status"], "uninterested")
+        self.assertEqual(saved["interestedIds"], ["2002"])
+
+    def test_bulk_endpoint_inserts_and_upserts_without_changing_status(self):
+        request = self.request(
+            "/api/listings/bulk",
+            csv_bytes([listing("3001", Title="New apartment")]),
+            "text/csv; charset=utf-8",
+        )
+        with urlopen(request) as response:
+            imported = json.load(response)
+        self.assertEqual(imported["imported"], 1)
+        self.assertEqual(imported["inserted"], 1)
+        self.assertEqual(imported["updated"], 0)
+        self.assertEqual(imported["count"], 3)
+        self.assertEqual(self.store.rows["3001"]["Status"], "pending")
+
+        self.store.rows["3001"]["Status"] = "interested"
+        request = self.request(
+            "/api/listings/bulk",
+            csv_bytes([listing("3001", Title="Updated apartment")]),
+            "application/csv",
+        )
+        with urlopen(request) as response:
+            imported = json.load(response)
+        self.assertEqual(imported["updated"], 1)
+        self.assertEqual(imported["inserted"], 0)
+        self.assertEqual(self.store.rows["3001"]["Title"], "Updated apartment")
+        self.assertEqual(self.store.rows["3001"]["Status"], "interested")
+
+    def test_bulk_rejects_wrong_content_type_and_invalid_csv_without_changes(self):
+        before = self.store.snapshot()
+        cases = [
+            (csv_bytes([listing("3001")]), "text/plain", 415),
+            (b"Posting ID,Interested\n3001,Y\n", "text/csv", 400),
+            (csv_bytes([listing("3001"), listing("3001")]), "text/csv", 400),
+        ]
+        for body, content_type, status in cases:
+            with self.subTest(content_type=content_type, status=status):
+                with self.assertRaises(HTTPError) as context:
+                    urlopen(self.request("/api/listings/bulk", body, content_type))
+                self.assertEqual(context.exception.code, status)
+                self.assertEqual(self.store.snapshot(), before)
+
+    def test_status_requires_json_and_unknown_ids_return_conflict(self):
+        with self.assertRaises(HTTPError) as context:
+            urlopen(self.request("/api/status", b"{}", "text/plain"))
+        self.assertEqual(context.exception.code, 415)
+
+        with self.assertRaises(HTTPError) as context:
+            urlopen(self.status_request("missing", "interested"))
+        self.assertEqual(context.exception.code, 409)
+
+    def test_health_endpoint(self):
+        with urlopen(self.base_url + "/api/health") as response:
+            payload = json.load(response)
+        self.assertEqual(payload, {"status": "ok"})
+
+
+if __name__ == "__main__":
+    unittest.main()

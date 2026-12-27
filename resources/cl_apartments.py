@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+"""
+Craigslist apartment tracker — SF, near (37.7642, -122.4532)
+
+Search: studio or 1BR, max $4,500, min 450 sqft, dogs OK, 4.2 mi radius.
+
+Output: resources/apartments.csv — one row per listing, matched on Posting ID.
+  - New listings are appended (Date added, New this run = Y).
+  - Existing rows are kept forever; blank/"Not listed" cells get filled,
+    but never overwritten.
+  - Your Notes column is never touched.
+  - Status and Interested are owned by the dashboard and are not included in the CSV.
+  - Same address + unit + rent => flagged as Possible repost.
+
+Anything the posting doesn't state is written as "Not listed". Never guessed.
+
+Usage:
+    pip install requests beautifulsoup4
+    python3 resources/cl_apartments.py            # full run (fetches detail pages)
+    python3 resources/cl_apartments.py --no-details  # fast: search results only
+    python3 resources/cl_apartments.py --limit 20    # test with first 20 listings
+    python3 resources/cl_apartments.py --debug       # show raw JSON of first posting
+"""
+
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from urllib.parse import urlencode
+
+import requests
+from bs4 import BeautifulSoup
+
+BASE = "https://sfbay.craigslist.org"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CACHE_DIR = os.path.join(SCRIPT_DIR, "cl_cache")
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+    ),
+    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://sfbay.craigslist.org/search/apa",
+}
+
+LAT, LON, RADIUS_MILES = 37.7642, -122.4532, 4.2
+MAX_PRICE = 4500
+MIN_SQFT = 450
+
+COLUMNS = [
+    "Date added", "Date posted", "New this run (Y/N)", "Posting ID", "Title", "Address",
+    "Unit number", "Neighborhood", "Tier", "Neighborhood confidence",
+    "Bedrooms", "Bathrooms", "Sq ft", "Base rent", "Total monthly rent", "Extra fees",
+    "Deposit", "Availability date", "Lease terms", "Laundry (in-unit / on-site / none)",
+    "Pet policy", "Building amenities", "Direct URL", "Possible repost",
+    "Scam warning signs", "Missing info", "Notes",
+]
+PROTECTED = {"Notes"}  # never overwritten, ever
+COMPUTED = {"New this run (Y/N)", "Possible repost", "Missing info", "Date added"}
+
+KEYS = {
+    "price": ["price", "Price", "Ask", "rent"],
+    "bedrooms": ["bedrooms", "Bedrooms", "beds", "Beds"],
+    "area": ["area", "Area", "sqft", "Sqft", "size", "Size"],
+    "title": ["title", "Name", "PostingTitle", "heading", "Heading"],
+    "url": ["url", "PostURL", "PostingURL", "href", "link"],
+    "neighborhood": ["neighborhood", "Neighborhood", "location", "Location", "areaName"],
+    "date": ["postedDate", "PostedDate", "datePosted", "DatePosted", "date"],
+    "lat": ["latitude", "Latitude", "lat", "Lat"],
+    "lon": ["longitude", "Longitude", "lon", "Lon"],
+    "pid": ["pid", "PID", "PostID", "PostingID", "id"],
+}
+
+SEARCH_PARAMS = {
+    "max_price": MAX_PRICE,
+    "min_bedrooms": 0,
+    "max_bedrooms": 1,
+    "minSqft": MIN_SQFT,
+    "pets_dog": 1,
+    "latitude": LAT,          # new-site style params (kept in case the API
+    "longitude": LON,         # honors them someday)
+    "radius": RADIUS_MILES,
+    "postal": "94117",        # legacy API geo params — these actually work
+    "search_distance": RADIUS_MILES,
+    "availabilityMode": 0,
+}
+
+# --------------------------------------------------------------------------
+# Basic helpers
+# --------------------------------------------------------------------------
+
+def pick(item, *cands):
+    for k in cands:
+        v = item.get(k)
+        if v is not None and v != "":
+            return v
+    return None
+
+
+def absolutize(u):
+    if not u:
+        return ""
+    u = str(u)
+    if u.startswith("http"):
+        return u
+    return BASE + (u if u.startswith("/") else "/" + u)
+
+
+def parse_number(v):
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    m = re.search(r"[\d,]+", str(v))
+    return int(m.group().replace(",", "")) if m else None
+
+
+def parse_float(v):
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        m = re.search(r"-?\d+\.?\d*", str(v))
+        return float(m.group()) if m else None
+
+
+def parse_datestr(v):
+    if v is None:
+        return ""
+    if isinstance(v, (int, float)):
+        try:
+            return datetime.fromtimestamp(int(v), tz=timezone.utc).strftime("%Y-%m-%d")
+        except (ValueError, OSError, OverflowError):
+            return str(v)
+    s = str(v)
+    if s.isdigit() and len(s) >= 10:
+        try:
+            return datetime.fromtimestamp(int(s), tz=timezone.utc).strftime("%Y-%m-%d")
+        except (ValueError, OSError, OverflowError):
+            return s
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).strftime("%Y-%m-%d")
+    except ValueError:
+        return s
+
+
+def haversine_miles(lat1, lon1, lat2, lon2):
+    r = 3958.8
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+# --------------------------------------------------------------------------
+# Search (JSON API, pagination + cluster expansion)
+# --------------------------------------------------------------------------
+
+def is_cluster(item):
+    if "geocluster" in item:
+        return True
+    u = item.get("url") or item.get("Url") or ""
+    return "geocluster=" in str(u)
+
+
+def extract_postings(data, depth=0):
+    postings = []
+    if depth > 2:
+        return postings
+    for item in data if isinstance(data, list) else []:
+        if isinstance(item, list):
+            postings.extend(extract_postings(item, depth))
+            continue
+        if not isinstance(item, dict):
+            continue
+        if "total_pages" in item or "total_count" in item:
+            continue
+        if is_cluster(item):
+            cu = absolutize(pick(item, "url", "Url"))
+            if not cu:
+                continue
+            # cluster sub-queries don't inherit our filters — pass them
+            # along so cluster results also obey price/bedrooms/sqft/pets.
+            cluster_filters = urlencode({
+                "max_price": MAX_PRICE, "min_bedrooms": 0, "max_bedrooms": 1,
+                "minSqft": MIN_SQFT, "pets_dog": 1,
+            })
+            sep = "&" if "?" in cu else "?"
+            try:
+                resp = requests.get(cu + sep + cluster_filters, headers=HEADERS, timeout=20)
+                resp.raise_for_status()
+                postings.extend(extract_postings(resp.json(), depth + 1))
+            except Exception as e:
+                print(f"  (cluster fetch failed: {e})", file=sys.stderr)
+            continue
+        postings.append(item)
+    return postings
+
+
+def fetch_jsonsearch(limit=None):
+    url = BASE + "/jsonsearch/apa"
+    raw, page, max_pages = [], 1, 1
+    while page <= max_pages and page <= 12:
+        params = dict(SEARCH_PARAMS)
+        if page > 1:
+            params["page"] = page
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict):
+            raise RuntimeError("Unexpected dict response: " + json.dumps(data)[:300])
+        for item in data:
+            if isinstance(item, dict) and "total_pages" in item:
+                try:
+                    max_pages = max(max_pages, int(item["total_pages"]))
+                except (TypeError, ValueError):
+                    pass
+        new = extract_postings(data)
+        raw.extend(new)
+        print(f"  search page {page}: {len(new)} postings", file=sys.stderr)
+        if limit and len(raw) >= limit:
+            return raw[:limit]
+        page += 1
+    return raw
+
+
+def normalize_search_item(item):
+    lat = parse_float(pick(item, *KEYS["lat"]))
+    lon = parse_float(pick(item, *KEYS["lon"]))
+    lat = lat / 1e6 if lat and lat > 1000 else lat
+    lon = lon / 1e6 if lon and lon < -1000 else lon
+
+    title = str(pick(item, *KEYS["title"]) or "").replace("&#36;", "$")
+    price = parse_number(pick(item, *KEYS["price"]))
+    beds = pick(item, *KEYS["bedrooms"])
+    area = parse_number(pick(item, *KEYS["area"]))
+
+    # Fallbacks: many landlords state size/beds/price only in the title,
+    # e.g. "1BD/1BA | 721 sqft | Sunset District | $4,543". Only parsed when
+    # explicitly stated — never guessed.
+    if price is None:
+        m = re.match(r"\$([\d,]+)", title)
+        if m:
+            price = int(m.group(1).replace(",", ""))
+    if area is None:
+        m = re.search(r"(\d{3,5})\s*(?:sq\.?\s?ft|ft\s*[2\u00b2]|ft2|sf)\b", title, re.I)
+        if m:
+            area = int(m.group(1).replace(",", ""))
+    if beds is None or beds == "":
+        if re.search(r"\bstudio\b", title, re.I):
+            beds = 0
+        else:
+            m = re.search(r"(\d)\s*(?:br|bd|bed)\b", title, re.I)
+            if m:
+                beds = int(m.group(1))
+    baths = None
+    m = re.search(r"(\d(?:\.\d)?)\s*(?:ba|bath)\b", title, re.I)
+    if m:
+        baths = m.group(1)
+
+    return {
+        "title": title,
+        "price": price,
+        "bedrooms": beds,
+        "bathrooms": baths,
+        "area": area,
+        "cl_neighborhood": (pick(item, *KEYS["neighborhood"]) or "").strip().lower(),
+        "url": absolutize(pick(item, *KEYS["url"])),
+        "date": parse_datestr(pick(item, *KEYS["date"])),
+        "lat": lat,
+        "lon": lon,
+        "pid": pick(item, *KEYS["pid"]),
+    }
+
+
+def extract_pid(row):
+    """Numeric posting ID from the URL (e.g. .../apa/d/1234567890.html)."""
+    url = row.get("Direct URL") or row.get("url") or ""
+    m = re.search(r"(\d{9,})\.html", url)
+    if m:
+        return m.group(1)
+    m = re.search(r"/([0-9a-zA-Z]{8,})\.html", url)
+    return m.group(1) if m else None
+
+
+# --------------------------------------------------------------------------
+# Neighborhood tiers
+# --------------------------------------------------------------------------
+
+# Poster-labeled neighborhoods (craigslist labels, lowercased)
+LABEL_MAP = {
+    # Tier 1
+    "duboce triangle": ("Tier 1", "Duboce Triangle"),
+    "lower haight": ("Tier 1", "Lower Haight"),
+    "castro / upper market": ("Tier 1", "Castro/Eureka Valley"),
+    "castro": ("Tier 1", "Castro/Eureka Valley"),
+    "eureka valley": ("Tier 1", "Castro/Eureka Valley"),
+    "mission dolores": ("Tier 1", "Mission Dolores"),
+    "dolores heights": ("Tier 1", "Mission Dolores"),
+    "hayes valley": ("Tier 1", "Hayes Valley"),
+    "corona heights": ("Tier 1", "Corona Heights/Buena Vista"),
+    "buena vista": ("Tier 1", "Corona Heights/Buena Vista"),
+    "buena vista park": ("Tier 1", "Corona Heights/Buena Vista"),
+    # Tier 2
+    "nopa": ("Tier 2", "NOPA/Alamo Square"),
+    "north of panhandle": ("Tier 2", "NOPA/Alamo Square"),
+    "alamo square": ("Tier 2", "NOPA/Alamo Square"),
+    "cole valley": ("Tier 2", "Cole Valley/Parnassus"),
+    "parnassus": ("Tier 2", "Cole Valley/Parnassus"),
+    "haight ashbury": ("Tier 2", "Haight-Ashbury"),
+    "haight-ashbury": ("Tier 2", "Haight-Ashbury"),
+    "japantown": ("Tier 2", "Japantown/Western Addition"),
+    "western addition": ("Tier 2", "Japantown/Western Addition"),
+    "fillmore": ("Tier 2", "Japantown/Western Addition"),
+    "cathedral hill": ("Tier 2", "Japantown/Western Addition"),
+    "anza vista": ("Tier 2", "Japantown/Western Addition"),
+    # Tier 3
+    "inner sunset": ("Tier 3", "Inner Sunset"),
+    "inner richmond": ("Tier 3", "Inner Richmond/Lone Mountain"),
+    "lone mountain": ("Tier 3", "Inner Richmond/Lone Mountain"),
+    "nob hill": ("Tier 3", "Nob Hill"),
+    "lower pacific heights": ("Tier 3", "Lower Pacific Heights"),
+    "lower pac hts": ("Tier 3", "Lower Pacific Heights"),
+    # Tier 4
+    "mission": ("Tier 4", "Mission"),
+    "noe valley": ("Tier 4", "Noe Valley"),
+    "civic center": ("Tier 4", "Civic Center"),
+    # Excluded (poster-labeled, unambiguous)
+    "tenderloin": ("Excluded", "Tenderloin"),
+    "presidio": ("Excluded", "Presidio"),
+    "mission bay": ("Excluded", "Mission Bay"),
+    "financial district": ("Excluded", "FiDi"),
+    "dogpatch": ("Excluded", "Dogpatch"),
+}
+
+# Labels needing a geo cross-check before assigning a tier
+AMBIGUOUS_LABELS = {"lower nob hill", "soma", "south of market", "soma / south beach"}
+
+# Coarse lat/lon boxes, checked in order. (name, tier, lat_min, lat_max, lon_min, lon_max)
+GEO_BOXES = [
+    # Excluded
+    ("Tenderloin (Geary to Market, Van Ness to Mason)", "Excluded", 37.7755, 37.7840, -122.4228, -122.4100),
+    ("East SoMa (east of 7th)", "Excluded", 37.7690, 37.7790, -122.4118, -122.3980),
+    ("Presidio", "Excluded", 37.7920, 37.8150, -122.4900, -122.4400),
+    ("Mission Bay", "Excluded", 37.7660, 37.7760, -122.4000, -122.3860),
+    ("FiDi", "Excluded", 37.7880, 37.7960, -122.4060, -122.3900),
+    ("Dogpatch", "Excluded", 37.7570, 37.7665, -122.4000, -122.3860),
+    # Tier 1
+    ("Duboce Triangle", "Tier 1", 37.7695, 37.7745, -122.4330, -122.4240),
+    ("Lower Haight", "Tier 1", 37.7700, 37.7780, -122.4340, -122.4200),
+    ("Hayes Valley", "Tier 1", 37.7740, 37.7790, -122.4300, -122.4195),
+    ("Corona Heights/Buena Vista", "Tier 1", 37.7600, 37.7720, -122.4430, -122.4300),
+    ("Castro/Eureka Valley", "Tier 1", 37.7580, 37.7690, -122.4410, -122.4270),
+    ("Mission Dolores", "Tier 1", 37.7580, 37.7690, -122.4270, -122.4160),
+    # Tier 2
+    ("NOPA/Alamo Square", "Tier 2", 37.7775, 37.7860, -122.4430, -122.4290),
+    ("Cole Valley/Parnassus", "Tier 2", 37.7620, 37.7750, -122.4580, -122.4410),
+    ("Haight-Ashbury", "Tier 2", 37.7690, 37.7775, -122.4580, -122.4340),
+    ("Japantown/Western Addition", "Tier 2", 37.7750, 37.7880, -122.4470, -122.4290),
+    # Tier 3
+    ("Inner Sunset", "Tier 3", 37.7560, 37.7770, -122.4780, -122.4560),
+    ("Inner Richmond/Lone Mountain", "Tier 3", 37.7760, 37.7870, -122.4780, -122.4540),
+    ("Lower Nob Hill (north of Geary)", "Tier 3", 37.7840, 37.7865, -122.4230, -122.4110),
+    ("Nob Hill", "Tier 3", 37.7865, 37.7950, -122.4230, -122.4110),
+    ("Lower Pacific Heights", "Tier 3", 37.7860, 37.7950, -122.4430, -122.4230),
+    # Tier 4
+    ("Mission", "Tier 4", 37.7480, 37.7660, -122.4280, -122.4040),
+    ("Civic Center (near City Hall/Van Ness)", "Tier 4", 37.7765, 37.7820, -122.4230, -122.4120),
+    ("Noe Valley", "Tier 4", 37.7430, 37.7560, -122.4380, -122.4200),
+    ("West SoMa (west of 7th)", "Tier 4", 37.7690, 37.7790, -122.4230, -122.4118),
+]
+
+
+def region_code(url):
+    """Craigslist sub-region from the URL, e.g. 'sfc' = San Francisco city."""
+    m = re.search(r"craigslist\.org/([a-z]{3})/", url or "")
+    return m.group(1) if m else None
+
+
+def passes_geo(l):
+    """Hard client-side gate: within RADIUS of the center AND in SF city.
+    Returns (ok, reason)."""
+    lat, lon, label, url = l["lat"], l["lon"], l["cl_neighborhood"], l["url"]
+    if lat is not None and lon is not None:
+        if haversine_miles(LAT, LON, lat, lon) > RADIUS_MILES:
+            return False, "outside 4.2 mi radius"
+        if label in CITY_EXCLUDED:
+            return False, f"{CITY_EXCLUDED[label]} (not SF)"
+        if not (37.70 <= lat <= 37.82 and -122.51 <= lon <= -122.35):
+            return False, "outside SF"
+        return True, ""
+    # No coordinates: only trust it if posted in the SF sub-region AND
+    # labeled with a known SF neighborhood.
+    if region_code(url) == "sfc" and label in LABEL_MAP:
+        return True, ""
+    return False, "location unverifiable (no coords, unknown area)"
+
+
+def market_lat(lon):
+    """Approximate latitude of Market Street at a given longitude (it runs diagonally)."""
+    return 37.774 + (lon + 122.4226) * 0.585
+
+
+def geo_label(lat, lon):
+    """Coarse rectangle lookup. Returns (name, tier, confidence) or None."""
+    if lat is None or lon is None:
+        return None
+    # outside SF entirely
+    if lat < 37.70 or lat > 37.82 or lon < -122.51 or lon > -122.35:
+        return ("Outside SF", "Excluded", "Medium (geo)")
+    # SoMa zone: between Market (diagonal) and Bryant, Van Ness to ~3rd.
+    # Checked BEFORE the tier boxes so points just south of Market don't
+    # fall into Duboce Triangle / Hayes Valley rectangles.
+    if -122.4230 <= lon <= -122.3980 and 37.7685 <= lat <= market_lat(lon):
+        if lon <= -122.4114:  # west of 7th St
+            return ("West SoMa (west of 7th)", "Tier 4", "Low (coarse geo)")
+        return ("East SoMa (east of 7th)", "Excluded", "Low (coarse geo)")
+    for name, tier, la, lb, oa, ob in GEO_BOXES:
+        if la <= lat <= lb and oa <= lon <= ob:
+            return (name, tier, "Low (coarse geo)")
+    return None
+
+
+# Non-SF cities that can show up inside the search radius
+CITY_EXCLUDED = {
+    "daly city": "Daly City", "brisbane": "Brisbane", "colma": "Colma",
+    "south san francisco": "South San Francisco", "san bruno": "San Bruno",
+    "oakland": "Oakland", "emeryville": "Emeryville", "berkeley": "Berkeley",
+    "alameda": "Alameda", "sausalito": "Sausalito",
+    "marin": "Marin County", "treasure island": "Treasure Island (outside core SF)",
+}
+
+
+def classify_neighborhood(cl_label, lat, lon):
+    """Returns (neighborhood, tier, confidence). Never guesses."""
+    g = geo_label(lat, lon)
+
+    if cl_label in CITY_EXCLUDED:
+        return (CITY_EXCLUDED[cl_label], "Excluded", "High (poster-labeled)")
+
+    if cl_label in AMBIGUOUS_LABELS and g:
+        # cross-check ambiguous labels against geo box
+        if cl_label == "lower nob hill":
+            if g[1] == "Excluded":  # south of Geary = Tenderloin per your rules
+                return ("Tenderloin", "Excluded", "Medium (label + geo)")
+            return ("Lower Nob Hill (north of Geary)", g[1], "Medium (label + geo)")
+        # soma variants
+        if g[0].startswith("West SoMa"):
+            return ("West SoMa", "Tier 4", "Medium (label + geo)")
+        if g[1] == "Excluded":
+            return (g[0], "Excluded", "Medium (label + geo)")
+        return ("Unranked", "Unranked", "Low (label + geo)")
+    if cl_label in LABEL_MAP:
+        tier, name = LABEL_MAP[cl_label]
+        return (name, tier, "High (poster-labeled)")
+    if g:
+        return g
+    if cl_label:
+        return (cl_label.title(), "Unranked", "Low (unmapped poster label)")
+    return ("Not listed", "Unranked", "Low (no location)")
+
+
+# --------------------------------------------------------------------------
+# Detail page fetching / parsing
+# --------------------------------------------------------------------------
+
+def get_detail_html(url, pid, refetch=False):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    cache = os.path.join(CACHE_DIR, f"{pid}.html")
+    if os.path.exists(cache) and not refetch:
+        with open(cache, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    resp = requests.get(url, headers=HEADERS, timeout=20)
+    resp.raise_for_status()
+    with open(cache, "w", encoding="utf-8") as f:
+        f.write(resp.text)
+    time.sleep(1.2)  # be polite
+    return resp.text
+
+
+def attr_spans(soup):
+    out = []
+    # old pages use <p class="attrgroup">, new pages <div class="attrgroup">
+    for group in soup.select("p.attrgroup, div.attrgroup"):
+        for span in group.find_all("span"):
+            txt = " ".join(span.get_text(" ", strip=True).split())
+            if txt:
+                out.append(txt)
+    return out
+
+
+def parse_detail(html, base_rent):
+    """Extract structured fields from a posting page. Only reports what's stated."""
+    soup = BeautifulSoup(html, "html.parser")
+    d = {}
+
+    # numeric post id
+    m = re.search(r"post id[^0-9]*(\d{6,})", html, re.I)
+    d["post_id"] = m.group(1) if m else None
+
+    # address (only shown when the poster used a real address)
+    addr = soup.select_one("div.mapaddress")
+    d["address"] = " ".join(addr.get_text(" ", strip=True).split()) if addr else "Not listed"
+
+    # neighborhood label from the title line, e.g. "(hayes valley)"
+    small = soup.select_one("#titletextonly ~ small, .postingtitletext small")
+    if small:
+        d["cl_neighborhood"] = small.get_text(strip=True).strip("()").lower()
+
+    # title
+    t = soup.select_one("#titletextonly")
+    d["title"] = t.get_text(strip=True) if t else None
+
+    # price (may refine the search-page price)
+    p = soup.select_one(".postingtitletext .price, .price")
+    if p:
+        d["price"] = parse_number(p.get_text(strip=True))
+
+    # attributes
+    attrs = attr_spans(soup)
+    d["_attrs"] = attrs
+
+    # date posted: the page shows "N days ago" but the <time> element
+    # carries the real timestamp, e.g. datetime="2026-12-09T16:08:42-0800"
+    t_el = soup.select_one("time[datetime]")
+    if t_el:
+        m = re.match(r"(\d{4}-\d{2}-\d{2})", t_el.get("datetime") or "")
+        if m:
+            d["date_posted"] = m.group(1)
+
+    # bedrooms / sqft from the housing line, e.g. "1BR / 1Ba apartment" "600 ft2".
+    # New-site pages render the unit as "479ft 2" (space before the 2).
+    housing = " ".join(attrs)
+    m = re.search(r"(\d+)\s*br", housing, re.I)
+    if m:
+        d["bedrooms"] = int(m.group(1))
+    elif re.search(r"\bstudio\b", housing, re.I):
+        d["bedrooms"] = 0
+    m = re.search(r"(\d+(?:\.\d+)?)\s*ba\b", housing, re.I)
+    if m:
+        d["bathrooms"] = m.group(1)
+    m = re.search(r"(\d[\d,]*)\s*(?:ft\s*[2\u00b2]|ft2|sq\.?\s?ft|square feet)", housing, re.I)
+    if m:
+        d["area"] = int(m.group(1).replace(",", ""))
+
+    # laundry
+    laun = " ".join(a for a in attrs if "laundry" in a.lower() or re.search(r"\bw/d\b", a, re.I))
+    low = laun.lower()
+    if "in unit" in low or re.search(r"w/d in unit", low):
+        d["laundry"] = "in-unit"
+    elif "hookup" in low:
+        d["laundry"] = "hookups (stated)"
+    elif "in bldg" in low or "on site" in low:
+        d["laundry"] = "on-site"
+    elif "no laundry" in low:
+        d["laundry"] = "none"
+    else:
+        d["laundry"] = "Not listed"
+
+    # pets
+    pets = []
+    if any("dogs are ok" in a.lower() for a in attrs):
+        pets.append("Dogs OK")
+    if any("cats are ok" in a.lower() for a in attrs):
+        pets.append("Cats OK")
+    d["pet_policy"] = "; ".join(pets) if pets else "Dogs OK (search filter)"
+
+    # deposit
+    m = re.search(r"deposit[^0-9$]*(\$?[\d,]+)", " ".join(attrs), re.I)
+    if m:
+        d["deposit"] = "$" + m.group(1).lstrip("$").replace(",", "")
+
+    # availability
+    av = next((a for a in attrs if re.search(r"\bavailable\b", a, re.I)), None)
+    if av:
+        d["availability"] = re.sub(r"^available( on)?\s*", "", av, flags=re.I).strip() or av
+
+    # amenities: remaining attribute values that aren't core fields
+    skip_pat = re.compile(
+        r"(br\b|ba\b|ft2|ft²|laundry|deposit|available|dogs are|cats are|apartment$|"
+        r"condo$|townhouse$|house$|room$)", re.I)
+    amen = []
+    for a in attrs:
+        if skip_pat.search(a):
+            continue
+        amen.append(a)
+    d["amenities"] = "; ".join(dict.fromkeys(amen)) if amen else "Not listed"
+
+    # body text
+    body_el = soup.select_one("#postingbody")
+    body = " ".join(body_el.get_text(" ", strip=True).split()) if body_el else ""
+    body = re.sub(r"QR Code Link to This Post", "", body).strip()
+    d["_body"] = body
+
+    # laundry fallback: stated in the posting text (e.g. "Community Laundry Room")
+    if d["laundry"] == "Not listed" and body:
+        lowb = body.lower()
+        if re.search(r"\bin[- ]unit\s+(?:washer|laundry)", lowb) or \
+                re.search(r"(?:washer|laundry)[^.]{0,30}\bin[- ]unit\b", lowb):
+            d["laundry"] = "in-unit (per posting text)"
+        elif re.search(r"\blaundry\s+(room|facility|facilities|on[- ]site)", lowb) or \
+                re.search(r"\blaundry\s+in\s+(the\s+)?(building|bldg)", lowb):
+            d["laundry"] = "on-site (per posting text)"
+
+    # availability (fallback: stated in body)
+    if "availability" not in d:
+        m = re.search(r"available[:\s]+((?:now|immediately|[a-z]+ \d{1,2}(?:st|nd|rd|th)?,? ?\d{0,4}|[\d/]+))",
+                      body, re.I)
+        if m:
+            d["availability"] = m.group(1)
+
+    # lease terms (only when explicitly stated)
+    m = re.search(r"(\d{1,2})\s*[- ]?month(?:ly)?\s*(?:lease|minimum|term)", body, re.I)
+    if m:
+        d["lease_terms"] = f"{m.group(1)}-month lease"
+    elif re.search(r"month[- ]to[- ]month", body, re.I):
+        d["lease_terms"] = "month-to-month"
+    else:
+        d["lease_terms"] = "Not listed"
+
+    # unit number: "#4", "unit B", "apt 3" -- must be explicitly stated.
+    # Word-boundary + uppercase-letter rules prevent "Community" -> "y" bugs.
+    unit_pat = (r"\b(?:[Aa][Pp][Tt]|[Aa]partment|[Uu]nit)\b\.?\s*#?\s*(?:no\.?\s*)?"
+                r"(\d[\w-]*|[A-Z](?=\b))")
+    m = re.search(unit_pat, d["address"])
+    if m:
+        d["unit"] = m.group(1)
+    else:
+        m = re.search(unit_pat, body)
+        d["unit"] = m.group(1) if m else "Not listed"
+
+    # deposit fallback from body
+    if "deposit" not in d:
+        m = re.search(r"deposit(?:\s+(?:is|of))?\s*:?\s*\$?([\d,]+)", body, re.I)
+        if m:
+            d["deposit"] = "$" + m.group(1)
+
+    # extra fees (only explicit monthly fees)
+    fees = []
+    m = re.search(r"pet\s*rent[^0-9$]*\$?([\d,]+)", body, re.I)
+    if m:
+        fees.append(f"pet rent ${m.group(1)}/mo")
+    m = re.search(r"parking[^0-9$]*\$?([\d,]+)\s*(?:/|per\s*)?mo", body, re.I)
+    if m:
+        fees.append(f"parking ${m.group(1)}/mo")
+    m = re.search(r"utilit(?:y|ies) (?:fee|charge)[^0-9$]*\$?([\d,]+)", body, re.I)
+    if m:
+        fees.append(f"utilities ${m.group(1)}/mo")
+    d["extra_fees"] = "; ".join(fees) if fees else "Not listed"
+
+    # scam warning signs (heuristics, reported as such)
+    flags = []
+    rent = d.get("price") or base_rent
+    area = d.get("area")
+    if rent and area and rent / area < 1.8:
+        flags.append("rent unusually low for sqft")
+    lowbody = body.lower()
+    if re.search(r"\bzelle\b|cash\s?app|venmo|wire transfer|western union", lowbody):
+        flags.append("requests off-platform payment")
+    if "no credit check" in lowbody:
+        flags.append("no credit check")
+    if re.search(r"deposit.{0,40}(before|without).{0,20}(viewing|seeing)", lowbody):
+        flags.append("deposit before viewing")
+    d["scam_flags"] = "; ".join(flags) if flags else "None apparent"
+
+    return d
+
+
+# --------------------------------------------------------------------------
+# CSV management
+# --------------------------------------------------------------------------
+
+def load_csv(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def write_csv(path, rows):
+    # Keep the scraper contract fixed. In particular, legacy Interested values
+    # and other non-scraper keys are deliberately omitted from the output.
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in COLUMNS})
+
+
+def blankish(v):
+    return v is None or str(v).strip() in ("", "Not listed")
+
+
+def fill_blanks(old, new):
+    """Fill blank/'Not listed' cells of old row from new data. Never overwrites."""
+    changed = []
+    for col, val in new.items():
+        if col in PROTECTED or col in COMPUTED or col.startswith("_"):
+            continue
+        if blankish(old.get(col)) and not blankish(val):
+            old[col] = str(val)
+            changed.append(col)
+    return changed
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description="Craigslist apartment tracker")
+    ap.add_argument("--csv", default=os.path.join(SCRIPT_DIR, "apartments.csv"))
+    ap.add_argument("--no-details", action="store_true", help="skip fetching posting pages")
+    ap.add_argument("--limit", type=int, help="only process first N search results (testing)")
+    ap.add_argument("--refetch", action="store_true", help="ignore cached posting pages")
+    ap.add_argument("--max-price", type=int, default=MAX_PRICE)
+    ap.add_argument("--min-sqft", type=int, default=MIN_SQFT)
+    ap.add_argument("--debug", action="store_true")
+    args = ap.parse_args()
+
+    print("Fetching search results...", file=sys.stderr)
+    raw = fetch_jsonsearch(limit=args.limit)
+    listings = [normalize_search_item(i) for i in raw]
+    print(f"{len(listings)} listings from search\n", file=sys.stderr)
+
+    rows = load_csv(args.csv)
+    by_pid = {r.get("Posting ID"): r for r in rows if r.get("Posting ID")}
+
+    new_rows, updated, skipped = [], 0, 0
+    for i, l in enumerate(listings):
+        # Enforce geo constraints exactly: within 4.2 mi of the center AND
+        # in SF city. Anything else is skipped entirely.
+        ok, why = passes_geo(l)
+        if not ok:
+            skipped += 1
+            print(f"  [{i}] skipped ({why}): {l['title'][:50]}", file=sys.stderr)
+            continue
+
+        pid = l["pid"] or extract_pid(l) or f"url:{l['url']}"
+
+        detail = {}
+        if not args.no_details and l["url"]:
+            try:
+                html = get_detail_html(l["url"], pid, refetch=args.refetch)
+                detail = parse_detail(html, l["price"])
+                if detail.get("post_id"):
+                    pid = detail["post_id"]
+            except Exception as e:
+                print(f"  [{i}] detail fetch failed: {e}", file=sys.stderr)
+        if args.debug and i == 0:
+            print("\n--- DEBUG raw first posting ---")
+            print(json.dumps(raw[0], indent=2)[:2500])
+            if detail:
+                print("--- DEBUG parsed detail keys ---")
+                print(json.dumps({k: v for k, v in detail.items() if not k.startswith("_")}, indent=2))
+            print("--- END DEBUG ---\n")
+
+        # neighborhood
+        label = detail.get("cl_neighborhood") or l["cl_neighborhood"]
+        hood, tier, conf = classify_neighborhood(label, l["lat"], l["lon"])
+
+        # core numbers (detail page wins when it states them)
+        price = detail.get("price") or l["price"] or 0
+        area = detail.get("area") or l["area"]
+        beds = detail.get("bedrooms", l["bedrooms"])
+        if beds is None:
+            beds = 0 if re.search(r"studio", l["title"], re.I) else None
+
+        # hard re-check of criteria (cluster/API data can be inconsistent)
+        beds_i = beds if isinstance(beds, int) else None
+        if beds_i is None and isinstance(l["bedrooms"], int):
+            beds_i = l["bedrooms"]
+        if (price and price > args.max_price) or (beds_i is not None and beds_i > 1) \
+                or (area is not None and area < args.min_sqft):
+            skipped += 1
+            print(f"  [{i}] skipped (fails criteria: "
+                  f"price={price}, beds={beds_i}, sqft={area}): {l['title'][:40]}",
+                  file=sys.stderr)
+            continue
+
+        newdata = {
+            "Title": detail.get("title") or l["title"],
+            "Address": detail.get("address", "Not listed"),
+            "Unit number": detail.get("unit", "Not listed"),
+            "Neighborhood": hood,
+            "Tier": tier,
+            "Neighborhood confidence": conf,
+            "Bedrooms": beds if beds is not None else "Not listed",
+            "Bathrooms": detail.get("bathrooms") or l["bathrooms"] or "Not listed",
+            "Sq ft": area if area else "Not listed",
+            "Base rent": f"${price}" if price else "Not listed",
+            "Total monthly rent": f"${price}" if price else "Not listed",
+            "Extra fees": detail.get("extra_fees", "Not listed"),
+            "Deposit": detail.get("deposit", "Not listed"),
+            "Date posted": detail.get("date_posted") or l["date"] or "Not listed",
+            "Availability date": detail.get("availability", "Not listed"),
+            "Lease terms": detail.get("lease_terms", "Not listed"),
+            "Laundry (in-unit / on-site / none)": detail.get("laundry", "Not listed"),
+            "Pet policy": detail.get("pet_policy", "Dogs OK (search filter)"),
+            "Building amenities": detail.get("amenities", "Not listed"),
+            "Direct URL": l["url"],
+            "Scam warning signs": detail.get("scam_flags", "Not checked (no details)"),
+        }
+
+        if pid in by_pid:
+            ch = fill_blanks(by_pid[pid], newdata)
+            if ch:
+                updated += 1
+                print(f"  [{i}] filled blanks in PID {pid}: {', '.join(ch)}", file=sys.stderr)
+        else:
+            row = {c: "" for c in COLUMNS}
+            row["Date added"] = datetime.now().strftime("%Y-%m-%d")
+            row["New this run (Y/N)"] = "Y"
+            row["Posting ID"] = pid
+            for col, val in newdata.items():
+                row[col] = str(val)
+            rows.append(row)
+            by_pid[pid] = row
+            new_rows.append(row)
+            print(f"  [{i}] new: PID {pid} — {row['Title'][:60]}", file=sys.stderr)
+
+    # New this run: Y only for rows added this run
+    for r in rows:
+        if r not in new_rows:
+            r["New this run (Y/N)"] = "N"
+
+    # Repost detection: same address + unit + rent
+    groups = {}
+    for r in rows:
+        key = (
+            (r.get("Address") or "").strip().lower(),
+            (r.get("Unit number") or "").strip().lower(),
+            (r.get("Base rent") or "").strip(),
+        )
+        if key[0] and key[0] != "not listed" and key[0] != "not checked (no details)":
+            groups.setdefault(key, []).append(r.get("Posting ID"))
+    for r in rows:
+        key = (
+            (r.get("Address") or "").strip().lower(),
+            (r.get("Unit number") or "").strip().lower(),
+            (r.get("Base rent") or "").strip(),
+        )
+        pids = groups.get(key, [])
+        others = [p for p in pids if p != r.get("Posting ID")]
+        r["Possible repost"] = (
+            f"Y — same address/unit/rent as PID {', '.join(others)}" if others else "N"
+        )
+
+    # Missing info
+    for r in rows:
+        missing = [
+            c for c in ["Address", "Unit number", "Sq ft", "Deposit", "Availability date",
+                        "Lease terms", "Laundry (in-unit / on-site / none)", "Extra fees"]
+            if blankish(r.get(c))
+        ]
+        r["Missing info"] = ", ".join(missing) if missing else "None"
+
+    write_csv(args.csv, rows)
+
+    # console summary
+    tiers = {}
+    for r in rows:
+        if r in new_rows:
+            tiers[r.get("Tier", "?")] = tiers.get(r.get("Tier", "?"), 0) + 1
+    print(f"\nDone. Wrote {len(rows)} rows to {args.csv}")
+    print(f"  new this run: {len(new_rows)} | existing rows updated: {updated} | "
+          f"skipped (outside location constraints): {skipped}")
+    if new_rows:
+        print("  new by tier: " + ", ".join(f"{k}: {v}" for k, v in sorted(tiers.items())))
+
+
+if __name__ == "__main__":
+    main()

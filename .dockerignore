@@ -1,0 +1,8 @@
+.git
+.gitignore
+__pycache__/
+*.pyc
+resources/
+tests/
+plan.txt
+README.md
