@@ -6,8 +6,8 @@ services:
     environment:
       MYSQL_DATABASE: ${MYSQL_DATABASE:-apartments}
       MYSQL_USER: ${MYSQL_USER:-apartments}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-apartments}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-apartments-root}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
     ports:
       - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
     volumes:
@@ -19,15 +19,38 @@ services:
       retries: 20
       start_period: 10s
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   dashboard:
     build: .
+    # Container hardening (rivalry pattern): PID 1 reaping, immutable
+    # filesystem, no Linux capabilities, no privilege escalation.
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       MYSQL_DATABASE: ${MYSQL_DATABASE:-apartments}
       MYSQL_USER: ${MYSQL_USER:-apartments}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-apartments}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      # Login accounts (bootstrap on first start; existing ones never reset).
+      JASH_PASSWORD: ${JASH_PASSWORD:-}
+      JENIE_PASSWORD: ${JENIE_PASSWORD:-}
+      # Production sets this (e.g. https://apartments.uxj.io): write requests
+      # must carry a matching Origin header. Leave unset in development.
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      # Embedded Craigslist poller (seconds; 0 disables, dev default).
+      CRAIGSLIST_POLL_SECONDS: ${CRAIGSLIST_POLL_SECONDS:-0}
       # Gmail outreach (docs/email-gmail.md). Leave unset in .env to disable.
       GMAIL_OAUTH_CLIENT_ID: ${GMAIL_OAUTH_CLIENT_ID:-}
       GMAIL_OAUTH_CLIENT_SECRET: ${GMAIL_OAUTH_CLIENT_SECRET:-}
@@ -39,11 +62,30 @@ services:
       # Zillow rental-alert ingestion (docs/zillow.md); 0 disables polling.
       GMAIL_ZILLOW_POLL_SECONDS: ${GMAIL_ZILLOW_POLL_SECONDS:-600}
     ports:
-      - "127.0.0.1:${PORT:-8000}:8000"
+      # Loopback bind by default; the PC's nginx reaches the app over the
+      # shared external "frontend" network instead of this published port.
+      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8000}:8000"
+    networks:
+      - default
+      - frontend
     depends_on:
       mysql:
         condition: service_healthy
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  # The PC's existing reverse-proxy network (same one rivalry-fitness uses).
+  # The dashboard joins it with the alias below, so nginx routes
+  # apartments.uxj.io -> http://apartments:8000 over Docker DNS.
+  # Create it once on any host that doesn't have it yet:
+  #   docker network create frontend
+  frontend:
+    external: true
 
 volumes:
   mysql-data:

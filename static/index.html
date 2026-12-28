@@ -24,12 +24,20 @@
           <p class="header-subtitle">Compare the details. Build your shortlist. Keep everything in one place.</p>
         </div>
       </div>
-      <button class="refresh-button" id="refresh-button" type="button">
-        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M20 6v5h-5M4 18v-5h5m9.2-3A7 7 0 0 0 6.3 6.3L4 9m16 6-2.3 2.7A7 7 0 0 1 5.8 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-        <span>Refresh listings</span>
-      </button>
+      <div class="header-actions">
+        <button class="refresh-button" id="refresh-button" type="button">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M20 6v5h-5M4 18v-5h5m9.2-3A7 7 0 0 0 6.3 6.3L4 9m16 6-2.3 2.7A7 7 0 0 1 5.8 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Refresh listings</span>
+        </button>
+        <button class="refresh-button" id="logout-button" type="button" hidden>
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M9 21H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h3m4 4 4 4-4 4m4-4H9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Sign out</span>
+        </button>
+      </div>
     </div>
   </header>
 
@@ -347,6 +355,34 @@
   <div class="toast" id="toast" role="status" aria-live="polite" hidden>
     <span class="toast-icon" aria-hidden="true"></span>
     <span id="toast-message"></span>
+  </div>
+
+  <div class="login-view" id="login-view" hidden>
+    <div class="login-card" role="dialog" aria-labelledby="login-title">
+      <div class="login-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <path d="M6 27V9l10-5 10 5v18M3 27h26M11 27v-7h10v7M11 12h2m6 0h2m-10 4h2m6 0h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <p class="login-kicker">Your apartment search</p>
+          <h2 id="login-title">Sign in</h2>
+        </div>
+      </div>
+      <form id="login-form">
+        <label class="field">
+          <span>Username</span>
+          <input id="login-username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="login-password" type="password" autocomplete="current-password" required>
+        </label>
+        <p class="login-error" id="login-error" role="alert" hidden></p>
+        <button class="button button-primary login-submit" id="login-submit" type="submit">Sign in</button>
+      </form>
+    </div>
   </div>
 </body>
 </html>

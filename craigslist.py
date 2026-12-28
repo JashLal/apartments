@@ -4,35 +4,23 @@ Craigslist apartment tracker — SF, near (37.7642, -122.4532)
 
 Search: studio or 1BR, max $4,500, min 450 sqft, dogs OK, 4.2 mi radius.
 
-Output: resources/apartments.csv — one row per listing, matched on Posting ID.
-  - New listings are appended (Date added, New this run = Y).
-  - Date posted / Date updated are full ISO 8601 timestamps, normalized to
-    UTC ("Date updated" is "Not listed" unless Craigslist reports an edit).
-  - Legacy date-only Date posted values are upgraded to full timestamps once
-    a listing's detail page supplies one; otherwise never overwritten.
-  - Existing rows are kept forever; blank/"Not listed" cells get filled,
-    but never overwritten.
-  - Your Notes column is never touched.
-  - Status and Interested are owned by the dashboard and are not included in the CSV.
-  - Same address + unit + rent => flagged as Possible repost.
+Embedded in the dashboard (docs/plan-networking.md §1.9): CraigslistService
+reads the current listings from MySQL, runs the search, fetches detail pages
+only for listings whose `detail_parsed` marker is not yet set, merges with
+fill_blanks semantics (blanks filled, never overwritten, Notes untouched),
+recomputes the computed columns across the full row set, and upserts the
+merged rows back into MySQL. The scraper is driven by an in-app poller
+(CRAIGSLIST_POLL_SECONDS) and by POST /api/craigslist/sync; there is no CSV
+pipeline and no host cron.
 
 Anything the posting doesn't state is written as "Not listed". Never guessed.
-
-Usage:
-    pip install requests beautifulsoup4
-    python3 resources/cl_apartments.py            # full run (fetches detail pages)
-    python3 resources/cl_apartments.py --no-details  # fast: search results only
-    python3 resources/cl_apartments.py --limit 20    # test with first 20 listings
-    python3 resources/cl_apartments.py --debug       # show raw JSON of first posting
 """
 
-import argparse
-import csv
 import json
 import math
-import os
 import re
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlencode
@@ -41,8 +29,6 @@ import requests
 from bs4 import BeautifulSoup
 
 BASE = "https://sfbay.craigslist.org"
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-CACHE_DIR = os.path.join(SCRIPT_DIR, "cl_cache")
 
 HEADERS = {
     "User-Agent": (
@@ -503,16 +489,13 @@ def classify_neighborhood(cl_label, lat, lon):
 # Detail page fetching / parsing
 # --------------------------------------------------------------------------
 
-def get_detail_html(url, pid, refetch=False):
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    cache = os.path.join(CACHE_DIR, f"{pid}.html")
-    if os.path.exists(cache) and not refetch:
-        with open(cache, encoding="utf-8", errors="replace") as f:
-            return f.read()
+def fetch_detail_html(url):
+    """Fetch one posting page. No HTML cache anymore: the store's
+    detail_parsed marker decides whether a page is fetched at all, and
+    fill_blanks never overwrites, so each detail page is effectively parsed
+    once per listing ever (same outcome as the old pid-keyed cache)."""
     resp = requests.get(url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
-    with open(cache, "w", encoding="utf-8") as f:
-        f.write(resp.text)
     time.sleep(1.2)  # be polite
     return resp.text
 
@@ -717,25 +700,229 @@ def parse_detail(html, base_rent):
 
 
 # --------------------------------------------------------------------------
-# CSV management
+# Service (store-backed, mirrors the Gmail/Zillow pollers)
 # --------------------------------------------------------------------------
 
-def load_csv(path):
-    if not os.path.exists(path):
-        return []
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        return list(csv.DictReader(f))
+class CraigslistError(RuntimeError):
+    """A scrape could not be completed (network or parse failure)."""
 
 
-def write_csv(path, rows):
-    # Keep the scraper contract fixed. In particular, legacy Interested values
-    # and other non-scraper keys are deliberately omitted from the output.
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
-        w.writeheader()
+class SyncInProgressError(RuntimeError):
+    """A sync is already running; full runs with new detail pages take minutes."""
+
+
+def _utc_now_isoformat():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class CraigslistService:
+    """Dashboard-level Craigslist scraping for the HTTP handler and poller."""
+
+    def __init__(self, store, poll_seconds=None, fetch_search=None, fetch_detail=None):
+        self.store = store
+        self.poll_seconds = poll_seconds
+        # Injectable for tests; the defaults hit the real Craigslist API.
+        self._fetch_search = fetch_search or fetch_jsonsearch
+        self._fetch_detail = fetch_detail or fetch_detail_html
+        self._lock = threading.Lock()
+        self._sync_status = {
+            "lastRunAt": None,
+            "lastInserted": 0,
+            "lastUpdated": 0,
+            "lastNewThisRun": 0,
+            "lastError": None,
+        }
+
+    def status_payload(self):
+        return {
+            "ok": True,
+            "pollSeconds": self.poll_seconds,
+            **self._sync_status,
+        }
+
+    def sync(self):
+        """One full scrape; returns a summary dict. Idempotent."""
+        if not self._lock.acquire(blocking=False):
+            raise SyncInProgressError(
+                "A Craigslist sync is already in progress; check "
+                "GET /api/craigslist/status."
+            )
+        try:
+            result = self._run()
+            self._sync_status.update({
+                "lastRunAt": _utc_now_isoformat(),
+                "lastInserted": result["inserted"],
+                "lastUpdated": result["updated"],
+                "lastNewThisRun": result["newThisRun"],
+                "lastError": None,
+            })
+            return result
+        except Exception as error:
+            self._sync_status["lastError"] = str(error)
+            raise
+        finally:
+            self._lock.release()
+
+    def _run(self):
+        rows = self.store.listing_rows()
+        by_pid = {r.get("Posting ID"): r for r in rows if r.get("Posting ID")}
+
+        print("Craigslist sync: fetching search results...", file=sys.stderr)
+        raw = self._fetch_search()
+        listings = [normalize_search_item(i) for i in raw]
+        print(f"Craigslist sync: {len(listings)} listings from search", file=sys.stderr)
+
+        new_rows, updated, skipped = [], 0, 0
+        for i, l in enumerate(listings):
+            # Enforce geo constraints exactly: within 4.2 mi of the center AND
+            # in SF city. Anything else is skipped entirely.
+            ok, why = passes_geo(l)
+            if not ok:
+                skipped += 1
+                print(f"  [{i}] skipped ({why}): {l['title'][:50]}", file=sys.stderr)
+                continue
+
+            pid = l["pid"] or extract_pid(l) or f"url:{l['url']}"
+
+            # Detail pages: fetch only when this listing has never been
+            # parsed (the store's detail_parsed marker replaces cl_cache).
+            detail = {}
+            if l["url"] and not by_pid.get(pid, {}).get("_detail_parsed"):
+                try:
+                    html = self._fetch_detail(l["url"])
+                    detail = parse_detail(html, l["price"])
+                    if detail.get("post_id"):
+                        pid = detail["post_id"]
+                except Exception as e:
+                    print(f"  [{i}] detail fetch failed: {e}", file=sys.stderr)
+
+            # neighborhood
+            label = detail.get("cl_neighborhood") or l["cl_neighborhood"]
+            hood, tier, conf = classify_neighborhood(label, l["lat"], l["lon"])
+
+            # core numbers (detail page wins when it states them)
+            price = detail.get("price") or l["price"] or 0
+            area = detail.get("area") or l["area"]
+            beds = detail.get("bedrooms", l["bedrooms"])
+            if beds is None:
+                beds = 0 if re.search(r"studio", l["title"], re.I) else None
+
+            # hard re-check of criteria (cluster/API data can be inconsistent)
+            beds_i = beds if isinstance(beds, int) else None
+            if beds_i is None and isinstance(l["bedrooms"], int):
+                beds_i = l["bedrooms"]
+            if (price and price > MAX_PRICE) or (beds_i is not None and beds_i > 1) \
+                    or (area is not None and area < MIN_SQFT):
+                skipped += 1
+                print(f"  [{i}] skipped (fails criteria: "
+                      f"price={price}, beds={beds_i}, sqft={area}): {l['title'][:40]}",
+                      file=sys.stderr)
+                continue
+
+            newdata = {
+                "Title": detail.get("title") or l["title"],
+                "Address": detail.get("address", "Not listed"),
+                "Unit number": detail.get("unit", "Not listed"),
+                "Neighborhood": hood,
+                "Tier": tier,
+                "Neighborhood confidence": conf,
+                "Bedrooms": beds if beds is not None else "Not listed",
+                "Bathrooms": detail.get("bathrooms") or l["bathrooms"] or "Not listed",
+                "Sq ft": area if area else "Not listed",
+                "Base rent": f"${price}" if price else "Not listed",
+                "Total monthly rent": f"${price}" if price else "Not listed",
+                "Extra fees": detail.get("extra_fees", "Not listed"),
+                "Deposit": detail.get("deposit", "Not listed"),
+                "Date posted": detail.get("date_posted") or l["date"] or "Not listed",
+                "Date updated": detail.get("date_updated") or "Not listed",
+                "Availability date": detail.get("availability", "Not listed"),
+                "Lease terms": detail.get("lease_terms", "Not listed"),
+                "Laundry (in-unit / on-site / none)": detail.get("laundry", "Not listed"),
+                "Pet policy": detail.get("pet_policy", "Dogs OK (search filter)"),
+                "Building amenities": detail.get("amenities", "Not listed"),
+                "Direct URL": l["url"],
+                "Scam warning signs": detail.get("scam_flags", "Not checked (no details)"),
+            }
+
+            if pid in by_pid:
+                ch = fill_blanks(by_pid[pid], newdata)
+                if ch:
+                    updated += 1
+                    print(f"  [{i}] filled blanks in PID {pid}: {', '.join(ch)}",
+                          file=sys.stderr)
+                if detail:
+                    by_pid[pid]["_detail_parsed"] = _utc_now_isoformat()
+            else:
+                row = {c: "" for c in COLUMNS}
+                row["Date added"] = datetime.now().strftime("%Y-%m-%d")
+                row["New this run (Y/N)"] = "Y"
+                row["Posting ID"] = pid
+                for col, val in newdata.items():
+                    row[col] = str(val)
+                if detail:
+                    row["_detail_parsed"] = _utc_now_isoformat()
+                rows.append(row)
+                by_pid[pid] = row
+                new_rows.append(row)
+                print(f"  [{i}] new: PID {pid} — {row['Title'][:60]}", file=sys.stderr)
+
+        # New this run: Y only for rows added this run
+        new_ids = {r["Posting ID"] for r in new_rows}
         for r in rows:
-            w.writerow({k: r.get(k, "") for k in COLUMNS})
+            r["New this run (Y/N)"] = "Y" if r.get("Posting ID") in new_ids else "N"
 
+        # Repost detection: same address + unit + rent
+        groups = {}
+        for r in rows:
+            key = (
+                (r.get("Address") or "").strip().lower(),
+                (r.get("Unit number") or "").strip().lower(),
+                (r.get("Base rent") or "").strip(),
+            )
+            if key[0] and key[0] != "not listed" and key[0] != "not checked (no details)":
+                groups.setdefault(key, []).append(r.get("Posting ID"))
+        for r in rows:
+            key = (
+                (r.get("Address") or "").strip().lower(),
+                (r.get("Unit number") or "").strip().lower(),
+                (r.get("Base rent") or "").strip(),
+            )
+            pids = groups.get(key, [])
+            others = [p for p in pids if p != r.get("Posting ID")]
+            r["Possible repost"] = (
+                f"Y — same address/unit/rent as PID {', '.join(others)}" if others else "N"
+            )
+
+        # Missing info
+        for r in rows:
+            missing = [
+                c for c in ["Address", "Unit number", "Sq ft", "Deposit", "Availability date",
+                            "Lease terms", "Laundry (in-unit / on-site / none)", "Extra fees"]
+                if blankish(r.get(c))
+            ]
+            r["Missing info"] = ", ".join(missing) if missing else "None"
+
+        # Upsert the merged full row set back into MySQL (workflow Status is
+        # owned by the dashboard and preserved by bulk_upsert).
+        result = {"inserted": 0, "updated": 0}
+        if rows:
+            result = self.store.bulk_upsert(rows)
+
+        summary = {
+            "ok": True,
+            "inserted": result["inserted"],
+            "updated": result["updated"],
+            "newThisRun": len(new_rows),
+            "skipped": skipped,
+            "total": len(rows),
+        }
+        print(
+            f"Craigslist sync done: {summary['inserted']} inserted, "
+            f"{summary['updated']} existing, {summary['newThisRun']} new this run, "
+            f"{skipped} skipped",
+            file=sys.stderr,
+        )
+        return summary
 
 def blankish(v):
     return v is None or str(v).strip() in ("", "Not listed")
@@ -772,173 +959,3 @@ def fill_blanks(old, new):
             changed.append(col)
     return changed
 
-
-# --------------------------------------------------------------------------
-# Main
-# --------------------------------------------------------------------------
-
-def main():
-    ap = argparse.ArgumentParser(description="Craigslist apartment tracker")
-    ap.add_argument("--csv", default=os.path.join(SCRIPT_DIR, "apartments.csv"))
-    ap.add_argument("--no-details", action="store_true", help="skip fetching posting pages")
-    ap.add_argument("--limit", type=int, help="only process first N search results (testing)")
-    ap.add_argument("--refetch", action="store_true", help="ignore cached posting pages")
-    ap.add_argument("--max-price", type=int, default=MAX_PRICE)
-    ap.add_argument("--min-sqft", type=int, default=MIN_SQFT)
-    ap.add_argument("--debug", action="store_true")
-    args = ap.parse_args()
-
-    print("Fetching search results...", file=sys.stderr)
-    raw = fetch_jsonsearch(limit=args.limit)
-    listings = [normalize_search_item(i) for i in raw]
-    print(f"{len(listings)} listings from search\n", file=sys.stderr)
-
-    rows = load_csv(args.csv)
-    by_pid = {r.get("Posting ID"): r for r in rows if r.get("Posting ID")}
-
-    new_rows, updated, skipped = [], 0, 0
-    for i, l in enumerate(listings):
-        # Enforce geo constraints exactly: within 4.2 mi of the center AND
-        # in SF city. Anything else is skipped entirely.
-        ok, why = passes_geo(l)
-        if not ok:
-            skipped += 1
-            print(f"  [{i}] skipped ({why}): {l['title'][:50]}", file=sys.stderr)
-            continue
-
-        pid = l["pid"] or extract_pid(l) or f"url:{l['url']}"
-
-        detail = {}
-        if not args.no_details and l["url"]:
-            try:
-                html = get_detail_html(l["url"], pid, refetch=args.refetch)
-                detail = parse_detail(html, l["price"])
-                if detail.get("post_id"):
-                    pid = detail["post_id"]
-            except Exception as e:
-                print(f"  [{i}] detail fetch failed: {e}", file=sys.stderr)
-        if args.debug and i == 0:
-            print("\n--- DEBUG raw first posting ---")
-            print(json.dumps(raw[0], indent=2)[:2500])
-            if detail:
-                print("--- DEBUG parsed detail keys ---")
-                print(json.dumps({k: v for k, v in detail.items() if not k.startswith("_")}, indent=2))
-            print("--- END DEBUG ---\n")
-
-        # neighborhood
-        label = detail.get("cl_neighborhood") or l["cl_neighborhood"]
-        hood, tier, conf = classify_neighborhood(label, l["lat"], l["lon"])
-
-        # core numbers (detail page wins when it states them)
-        price = detail.get("price") or l["price"] or 0
-        area = detail.get("area") or l["area"]
-        beds = detail.get("bedrooms", l["bedrooms"])
-        if beds is None:
-            beds = 0 if re.search(r"studio", l["title"], re.I) else None
-
-        # hard re-check of criteria (cluster/API data can be inconsistent)
-        beds_i = beds if isinstance(beds, int) else None
-        if beds_i is None and isinstance(l["bedrooms"], int):
-            beds_i = l["bedrooms"]
-        if (price and price > args.max_price) or (beds_i is not None and beds_i > 1) \
-                or (area is not None and area < args.min_sqft):
-            skipped += 1
-            print(f"  [{i}] skipped (fails criteria: "
-                  f"price={price}, beds={beds_i}, sqft={area}): {l['title'][:40]}",
-                  file=sys.stderr)
-            continue
-
-        newdata = {
-            "Title": detail.get("title") or l["title"],
-            "Address": detail.get("address", "Not listed"),
-            "Unit number": detail.get("unit", "Not listed"),
-            "Neighborhood": hood,
-            "Tier": tier,
-            "Neighborhood confidence": conf,
-            "Bedrooms": beds if beds is not None else "Not listed",
-            "Bathrooms": detail.get("bathrooms") or l["bathrooms"] or "Not listed",
-            "Sq ft": area if area else "Not listed",
-            "Base rent": f"${price}" if price else "Not listed",
-            "Total monthly rent": f"${price}" if price else "Not listed",
-            "Extra fees": detail.get("extra_fees", "Not listed"),
-            "Deposit": detail.get("deposit", "Not listed"),
-            "Date posted": detail.get("date_posted") or l["date"] or "Not listed",
-            "Date updated": detail.get("date_updated") or "Not listed",
-            "Availability date": detail.get("availability", "Not listed"),
-            "Lease terms": detail.get("lease_terms", "Not listed"),
-            "Laundry (in-unit / on-site / none)": detail.get("laundry", "Not listed"),
-            "Pet policy": detail.get("pet_policy", "Dogs OK (search filter)"),
-            "Building amenities": detail.get("amenities", "Not listed"),
-            "Direct URL": l["url"],
-            "Scam warning signs": detail.get("scam_flags", "Not checked (no details)"),
-        }
-
-        if pid in by_pid:
-            ch = fill_blanks(by_pid[pid], newdata)
-            if ch:
-                updated += 1
-                print(f"  [{i}] filled blanks in PID {pid}: {', '.join(ch)}", file=sys.stderr)
-        else:
-            row = {c: "" for c in COLUMNS}
-            row["Date added"] = datetime.now().strftime("%Y-%m-%d")
-            row["New this run (Y/N)"] = "Y"
-            row["Posting ID"] = pid
-            for col, val in newdata.items():
-                row[col] = str(val)
-            rows.append(row)
-            by_pid[pid] = row
-            new_rows.append(row)
-            print(f"  [{i}] new: PID {pid} — {row['Title'][:60]}", file=sys.stderr)
-
-    # New this run: Y only for rows added this run
-    for r in rows:
-        if r not in new_rows:
-            r["New this run (Y/N)"] = "N"
-
-    # Repost detection: same address + unit + rent
-    groups = {}
-    for r in rows:
-        key = (
-            (r.get("Address") or "").strip().lower(),
-            (r.get("Unit number") or "").strip().lower(),
-            (r.get("Base rent") or "").strip(),
-        )
-        if key[0] and key[0] != "not listed" and key[0] != "not checked (no details)":
-            groups.setdefault(key, []).append(r.get("Posting ID"))
-    for r in rows:
-        key = (
-            (r.get("Address") or "").strip().lower(),
-            (r.get("Unit number") or "").strip().lower(),
-            (r.get("Base rent") or "").strip(),
-        )
-        pids = groups.get(key, [])
-        others = [p for p in pids if p != r.get("Posting ID")]
-        r["Possible repost"] = (
-            f"Y — same address/unit/rent as PID {', '.join(others)}" if others else "N"
-        )
-
-    # Missing info
-    for r in rows:
-        missing = [
-            c for c in ["Address", "Unit number", "Sq ft", "Deposit", "Availability date",
-                        "Lease terms", "Laundry (in-unit / on-site / none)", "Extra fees"]
-            if blankish(r.get(c))
-        ]
-        r["Missing info"] = ", ".join(missing) if missing else "None"
-
-    write_csv(args.csv, rows)
-
-    # console summary
-    tiers = {}
-    for r in rows:
-        if r in new_rows:
-            tiers[r.get("Tier", "?")] = tiers.get(r.get("Tier", "?"), 0) + 1
-    print(f"\nDone. Wrote {len(rows)} rows to {args.csv}")
-    print(f"  new this run: {len(new_rows)} | existing rows updated: {updated} | "
-          f"skipped (outside location constraints): {skipped}")
-    if new_rows:
-        print("  new by tier: " + ", ".join(f"{k}: {v}" for k, v in sorted(tiers.items())))
-
-
-if __name__ == "__main__":
-    main()

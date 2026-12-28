@@ -1,13 +1,11 @@
-import csv
-import base64
-import io
+import http.cookiejar
 import json
 import threading
 import unittest
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, HTTPCookieProcessor, urlopen
 
-import gmail
+import auth
 from app import (
     CSV_FIELDS,
     DashboardHandler,
@@ -15,10 +13,12 @@ from app import (
     EmailService,
     StatusTransitionError,
     UnknownListingsError,
-    parse_listings_csv,
 )
-from zillow import ZillowService
 from tests.test_zillow import REAL_BODY, FakeTransport, fake_message
+from zillow import ZillowService
+
+TEST_PASSWORD = "correct-horse-battery"
+JENIE_PASSWORD = "second-staple-battery"
 
 
 def listing(posting_id="1001", **values):
@@ -26,14 +26,6 @@ def listing(posting_id="1001", **values):
     row.update({"Posting ID": posting_id, "Title": "Test apartment"})
     row.update(values)
     return row
-
-
-def csv_bytes(rows, extra_fields=()):
-    output = io.StringIO(newline="")
-    writer = csv.DictWriter(output, fieldnames=list(CSV_FIELDS) + list(extra_fields))
-    writer.writeheader()
-    writer.writerows(rows)
-    return output.getvalue().encode("utf-8")
 
 
 class InMemoryStore:
@@ -50,6 +42,10 @@ class InMemoryStore:
         self.email_state = {}
         self.seen = []
         self.zillow_seen = {}
+        # auth state
+        self.users = {}
+        self.sessions = {}
+        self.login_attempts = []
 
     def health(self):
         pass
@@ -64,6 +60,9 @@ class InMemoryStore:
             ),
             "lastModified": "2026-12-25T00:00:00+00:00",
         }
+
+    def listing_rows(self):
+        return [dict(self.rows[key]) for key in sorted(self.rows)]
 
     def update_status(self, changes):
         updates = {change["postingId"]: change["status"] for change in changes}
@@ -87,10 +86,16 @@ class InMemoryStore:
         for row in rows:
             posting_id = row["Posting ID"]
             stored = dict(self.rows.get(posting_id, {}))
-            stored.update(row)
+            # Workflow status (and the detail marker's set-once semantics) are
+            # owned by the store, mirroring the SQL upsert.
+            stored.update(
+                {key: value for key, value in row.items() if key != "Status"}
+            )
             stored.setdefault("Status", "pending")
             if not str(stored.get("Source") or "").strip():
                 stored["Source"] = "craigslist"
+            if row.get("_detail_parsed"):
+                stored["_detail_parsed"] = row["_detail_parsed"]
             self.rows[posting_id] = stored
         return {"imported": len(rows), "inserted": len(rows) - existing, "updated": existing}
 
@@ -189,75 +194,123 @@ class InMemoryStore:
     def prune_zillow_seen(self, days=45):
         pass
 
+    # -- auth store --------------------------------------------------------
 
-class CsvValidationTests(unittest.TestCase):
-    def test_parse_preserves_all_fields_and_multiline_values(self):
-        body = b"\xef\xbb\xbf" + csv_bytes([
-            listing("1001", Notes="Line one\nLine two", **{"Base rent": "$2,500"}),
-        ])
-        rows = parse_listings_csv(body)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["Posting ID"], "1001")
-        self.assertEqual(rows[0]["Base rent"], "$2,500")
-        self.assertEqual(rows[0]["Notes"], "Line one\nLine two")
+    def create_user(self, username, password_hash):
+        if username in self.users:
+            return False
+        self.users[username] = password_hash
+        return True
 
-    def test_legacy_interested_and_status_columns_are_ignored(self):
-        self.assertEqual(len(CSV_FIELDS), 28)
-        self.assertNotIn("Status", CSV_FIELDS)
-        self.assertNotIn("Contact email", CSV_FIELDS)
-        body = csv_bytes(
-            [listing("1001", Interested="Y", Status="unavailable")],
-            extra_fields=("Interested", "Status"),
+    def get_user(self, username):
+        if username not in self.users:
+            return None
+        return {"username": username, "password_hash": self.users[username]}
+
+    def set_user_password(self, username, password_hash):
+        if username not in self.users:
+            return False
+        self.users[username] = password_hash
+        return True
+
+    def create_session(self, username, token_hash):
+        self.sessions[token_hash] = {
+            "username": username,
+            "last_seen_at": None,
+            "expires_at": "3000-01-01 00:00:00",
+        }
+
+    def get_session(self, token_hash):
+        return dict(self.sessions[token_hash]) if token_hash in self.sessions else None
+
+    def touch_session(self, token_hash):
+        if token_hash in self.sessions:
+            self.sessions[token_hash]["last_seen_at"] = "2026-01-01 00:00:00"
+
+    def delete_session(self, token_hash):
+        self.sessions.pop(token_hash, None)
+
+    def delete_user_sessions(self, username):
+        self.sessions = {
+            token_hash: session
+            for token_hash, session in self.sessions.items()
+            if session["username"] != username
+        }
+
+    def record_login_failure(self, ip, username):
+        self.login_attempts.append({"ip": ip, "username": username})
+
+    def login_failure_counts(self, ip, username):
+        return (
+            sum(1 for attempt in self.login_attempts if attempt["ip"] == ip),
+            sum(1 for attempt in self.login_attempts if attempt["username"] == username),
         )
-        rows = parse_listings_csv(body)
-        self.assertNotIn("Interested", rows[0])
-        self.assertNotIn("Status", rows[0])
 
-    def test_parse_accepts_optional_contact_email_column(self):
-        body = csv_bytes(
-            [listing("1001", **{"Contact email": "relay@craigslist.org"})],
-            extra_fields=("Contact email",),
+    def clear_login_failures(self, ip, username):
+        self.login_attempts = [
+            attempt for attempt in self.login_attempts
+            if not (attempt["ip"] == ip and attempt["username"] == username)
+        ]
+
+
+class AuthenticatedTestCase(unittest.TestCase):
+    """Starts a dashboard server with bootstrapped accounts and a cookie jar.
+
+    The jar signs in as 'jash' once; every request through self.opener
+    carries the session cookie automatically.
+    """
+
+    def start_server(self, store, **server_kwargs):
+        auth.AuthService(store).bootstrap_accounts({
+            "JASH_PASSWORD": TEST_PASSWORD,
+            "JENIE_PASSWORD": JENIE_PASSWORD,
+        })
+        self.store = store
+        self.server = DashboardServer(
+            ("127.0.0.1", 0), DashboardHandler, store, **server_kwargs
         )
-        rows = parse_listings_csv(body)
-        self.assertEqual(rows[0]["Contact email"], "relay@craigslist.org")
-        # Files without the column keep working and don't carry the key.
-        rows = parse_listings_csv(csv_bytes([listing("1001")]))
-        self.assertNotIn("Contact email", rows[0])
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base_url = "http://127.0.0.1:{}".format(self.server.server_address[1])
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = build_opener(HTTPCookieProcessor(self.jar))
+        login_headers = {"Content-Type": "application/json"}
+        if getattr(self.server, "public_url", None):
+            # With PUBLIC_URL set even the login POST needs a matching Origin.
+            login_headers["Origin"] = self.server.public_url
+        with self.opener.open(Request(
+            self.base_url + "/api/login",
+            data=json.dumps({"username": "jash", "password": TEST_PASSWORD}).encode(),
+            headers=login_headers,
+            method="POST",
+        )) as response:
+            # Keep the raw cookie pair too: production marks it Secure, and
+            # cookie jars rightly refuse to send Secure cookies over http.
+            self.session_cookie = (response.headers.get("Set-Cookie") or "").split(";", 1)[0]
 
-    def test_parse_accepts_optional_source_column(self):
-        rows = parse_listings_csv(csv_bytes(
-            [listing("1001", Source="zillow"), listing("1002", Source="")],
-            extra_fields=("Source",),
-        ))
-        self.assertEqual(rows[0]["Source"], "zillow")
-        self.assertEqual(rows[1]["Source"], "")
-        # Files without the column keep working and don't carry the key.
-        rows = parse_listings_csv(csv_bytes([listing("1001")]))
-        self.assertNotIn("Source", rows[0])
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
 
-    def test_parse_rejects_unknown_source_values(self):
-        with self.assertRaisesRegex(ValueError, "unknown Source"):
-            parse_listings_csv(csv_bytes(
-                [listing("1001", Source="trulia")], extra_fields=("Source",)
-            ))
+    def request(self, path, body=b"", content_type="application/json"):
+        return Request(
+            self.base_url + path,
+            data=body,
+            headers={"Content-Type": content_type},
+            method="POST",
+        )
 
-    def test_parse_rejects_duplicate_ids_and_missing_columns(self):
-        with self.assertRaisesRegex(ValueError, "Duplicate Posting ID"):
-            parse_listings_csv(csv_bytes([listing("1001"), listing("1001")]))
-        with self.assertRaisesRegex(ValueError, "Missing CSV column"):
-            parse_listings_csv(b"Posting ID,Interested\n1001,Y\n")
+    def login_request(self, username, password, base_url=None):
+        return Request(
+            (base_url or self.base_url) + "/api/login",
+            data=json.dumps({"username": username, "password": password}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
 
-    def test_parse_rejects_empty_files_empty_ids_and_extra_values(self):
-        with self.assertRaisesRegex(ValueError, "at least one listing"):
-            parse_listings_csv(csv_bytes([]))
-        with self.assertRaisesRegex(ValueError, "empty Posting ID"):
-            parse_listings_csv(csv_bytes([listing("")]))
 
-        malformed = csv_bytes([listing("1001")]).decode("utf-8").splitlines()
-        malformed[1] += ",extra"
-        with self.assertRaisesRegex(ValueError, "too many values"):
-            parse_listings_csv("\n".join(malformed))
-
+class RequestValidationTests(unittest.TestCase):
     def test_request_validation_accepts_status_and_legacy_boolean(self):
         validated = DashboardHandler._validate_changes({"changes": [
             {"postingId": "1001", "status": "interested"},
@@ -285,45 +338,145 @@ class CsvValidationTests(unittest.TestCase):
                 DashboardHandler._validate_changes(payload)
 
 
-class DashboardApiTests(unittest.TestCase):
+class AuthenticationTests(AuthenticatedTestCase):
     def setUp(self):
-        self.store = InMemoryStore([
-            listing("2001", Notes="Unchanged"),
-            listing("2002", Status="interested"),
-        ])
-        self.server = DashboardServer(("127.0.0.1", 0), DashboardHandler, self.store)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.base_url = "http://127.0.0.1:{}".format(self.server.server_address[1])
+        self.start_server(InMemoryStore([]))
 
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
+    def test_health_is_public_and_login_sets_cookie(self):
+        with urlopen(self.base_url + "/api/health") as response:
+            self.assertEqual(json.load(response), {"status": "ok"})
+        # start_server() already logged in through the jar.
+        self.assertTrue(
+            any(cookie.name == auth.SESSION_COOKIE for cookie in self.jar)
+        )
 
-    def request(self, path, body, content_type):
+    def test_unauthenticated_api_calls_return_401(self):
+        for path in ("/api/listings", "/api/email/config", "/api/emails", "/api/zillow/sync"):
+            with self.subTest(path=path):
+                with self.assertRaises(HTTPError) as context:
+                    urlopen(self.base_url + path)
+                self.assertEqual(context.exception.code, 401)
+
+    def test_login_rejects_wrong_password_and_unknown_user_identically(self):
+        fresh_jar = http.cookiejar.CookieJar()
+        opener = build_opener(HTTPCookieProcessor(fresh_jar))
+        for username, password in (("jash", "wrong password"), ("nobody", TEST_PASSWORD)):
+            with self.subTest(username=username):
+                with self.assertRaises(HTTPError) as context:
+                    opener.open(self.login_request(username, password))
+                self.assertEqual(context.exception.code, 401)
+                body = context.exception.read().decode()
+                self.assertIn("Invalid username or password.", body)
+                # No enumeration: identical message for both cases.
+                self.assertEqual(body.count("Invalid"), 1)
+
+    def test_second_account_can_sign_in(self):
+        fresh_jar = http.cookiejar.CookieJar()
+        opener = build_opener(HTTPCookieProcessor(fresh_jar))
+        with opener.open(self.login_request("jenie", JENIE_PASSWORD)) as response:
+            self.assertTrue(json.load(response)["ok"])
+
+    def test_logout_revokes_the_session(self):
+        with self.opener.open(self.request("/api/logout")) as response:
+            self.assertTrue(json.load(response)["ok"])
+        # The cookie may still be in the jar, but the session is gone.
+        with self.assertRaises(HTTPError) as context:
+            self.opener.open(self.base_url + "/api/listings")
+        self.assertEqual(context.exception.code, 401)
+
+    def test_login_rate_limit_locks_the_account(self):
+        fresh_jar = http.cookiejar.CookieJar()
+        opener = build_opener(HTTPCookieProcessor(fresh_jar))
+        for _ in range(auth.MAX_ATTEMPTS_PER_ACCOUNT):
+            with self.assertRaises(HTTPError) as context:
+                opener.open(self.login_request("jash", "wrong password"))
+            self.assertEqual(context.exception.code, 401)
+        # The 11th attempt is locked out even with the correct password.
+        with self.assertRaises(HTTPError) as context:
+            opener.open(self.login_request("jash", TEST_PASSWORD))
+        self.assertEqual(context.exception.code, 429)
+
+    def test_successful_login_clears_the_attempt_budget(self):
+        fresh_jar = http.cookiejar.CookieJar()
+        opener = build_opener(HTTPCookieProcessor(fresh_jar))
+        for _ in range(auth.MAX_ATTEMPTS_PER_ACCOUNT - 1):
+            with self.assertRaises(HTTPError):
+                opener.open(self.login_request("jenie", "wrong password"))
+        # A successful login resets the count...
+        with opener.open(self.login_request("jenie", JENIE_PASSWORD)):
+            pass
+        # ...so one more failure is still just a 401, not a lockout.
+        with self.assertRaises(HTTPError) as context:
+            opener.open(self.login_request("jenie", "wrong password"))
+        self.assertEqual(context.exception.code, 401)
+
+
+class OriginCheckTests(AuthenticatedTestCase):
+    """CSRF defense: with PUBLIC_URL set, writes need a matching Origin."""
+
+    PUBLIC_URL = "https://apartments.uxj.io"
+
+    def setUp(self):
+        self.start_server(InMemoryStore([listing("2001")]), public_url=self.PUBLIC_URL)
+
+    def post_status(self, origin=None):
+        headers = {"Content-Type": "application/json", "Cookie": self.session_cookie}
+        if origin is not None:
+            headers["Origin"] = origin
         return Request(
-            self.base_url + path,
-            data=body,
-            headers={"Content-Type": content_type},
+            self.base_url + "/api/status",
+            data=json.dumps(
+                {"changes": [{"postingId": "2001", "status": "interested"}]}
+            ).encode(),
+            headers=headers,
             method="POST",
         )
+
+    def test_missing_or_wrong_origin_is_rejected(self):
+        for origin in (None, "https://evil.example"):
+            with self.subTest(origin=origin):
+                with self.assertRaises(HTTPError) as context:
+                    urlopen(self.post_status(origin))
+                self.assertEqual(context.exception.code, 403)
+        self.assertEqual(self.store.rows["2001"]["Status"], "pending")
+
+    def test_matching_origin_is_accepted(self):
+        with urlopen(self.post_status(self.PUBLIC_URL)) as response:
+            payload = json.load(response)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(self.store.rows["2001"]["Status"], "interested")
+
+    def test_login_also_requires_the_origin_header(self):
+        fresh_jar = http.cookiejar.CookieJar()
+        opener = build_opener(HTTPCookieProcessor(fresh_jar))
+        request = self.login_request("jash", TEST_PASSWORD)
+        request.add_header("Origin", "https://evil.example")
+        with self.assertRaises(HTTPError) as context:
+            opener.open(request)
+        self.assertEqual(context.exception.code, 403)
+
+
+class DashboardApiTests(AuthenticatedTestCase):
+    def setUp(self):
+        self.start_server(InMemoryStore([
+            listing("2001", Notes="Unchanged"),
+            listing("2002", Status="interested"),
+        ]))
 
     def status_request(self, posting_id, status, path="/api/status"):
         return self.request(
             path,
             json.dumps({"changes": [{"postingId": posting_id, "status": status}]}).encode("utf-8"),
-            "application/json",
         )
 
     def test_get_and_status_round_trip(self):
-        with urlopen(self.base_url + "/api/listings") as response:
+        with self.opener.open(self.base_url + "/api/listings") as response:
             initial = json.load(response)
         self.assertEqual(initial["interestedIds"], ["2002"])
         self.assertEqual(initial["listings"][0]["Status"], "pending")
         self.assertNotIn("Interested", initial["listings"][0])
 
-        with urlopen(self.status_request("2001", "interested")) as response:
+        with self.opener.open(self.status_request("2001", "interested")) as response:
             saved = json.load(response)
         self.assertTrue(saved["ok"])
         self.assertEqual(saved["updated"], 1)
@@ -332,12 +485,12 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(saved["listings"][0]["Notes"], "Unchanged")
 
     def test_status_can_toggle_between_interested_and_uninterested(self):
-        with urlopen(self.status_request("2002", "uninterested")) as response:
+        with self.opener.open(self.status_request("2002", "uninterested")) as response:
             saved = json.load(response)
         self.assertEqual(saved["listings"][1]["Status"], "uninterested")
         self.assertEqual(saved["interestedIds"], [])
 
-        with urlopen(self.status_request("2002", "interested")) as response:
+        with self.opener.open(self.status_request("2002", "interested")) as response:
             saved = json.load(response)
         self.assertEqual(saved["listings"][1]["Status"], "interested")
         self.assertEqual(saved["interestedIds"], ["2002"])
@@ -347,67 +500,28 @@ class DashboardApiTests(unittest.TestCase):
             with self.subTest(status=locked_status):
                 self.store.rows["2002"]["Status"] = locked_status
                 with self.assertRaises(HTTPError) as context:
-                    urlopen(self.status_request("2002", "interested"))
+                    self.opener.open(self.status_request("2002", "interested"))
                 self.assertEqual(context.exception.code, 409)
-                self.assertIn("pending, interested, or uninterested", context.exception.read().decode())
+                self.assertIn(
+                    "pending, interested, or uninterested",
+                    context.exception.read().decode(),
+                )
                 self.assertEqual(self.store.rows["2002"]["Status"], locked_status)
 
     def test_legacy_interested_endpoint_maps_to_status(self):
         body = json.dumps({"changes": [{"postingId": "2001", "interested": False}]}).encode()
-        with urlopen(self.request("/api/interested", body, "application/json")) as response:
+        with self.opener.open(self.request("/api/interested", body)) as response:
             saved = json.load(response)
         self.assertEqual(saved["listings"][0]["Status"], "uninterested")
         self.assertEqual(saved["interestedIds"], ["2002"])
 
-    def test_bulk_endpoint_inserts_and_upserts_without_changing_status(self):
-        request = self.request(
-            "/api/listings/bulk",
-            csv_bytes([listing("3001", Title="New apartment")]),
-            "text/csv; charset=utf-8",
-        )
-        with urlopen(request) as response:
-            imported = json.load(response)
-        self.assertEqual(imported["imported"], 1)
-        self.assertEqual(imported["inserted"], 1)
-        self.assertEqual(imported["updated"], 0)
-        self.assertEqual(imported["count"], 3)
-        self.assertEqual(self.store.rows["3001"]["Status"], "pending")
-        self.assertEqual(self.store.rows["3001"]["Source"], "craigslist")
-
-        self.store.rows["3001"]["Status"] = "interested"
-        request = self.request(
-            "/api/listings/bulk",
-            csv_bytes([listing("3001", Title="Updated apartment")]),
-            "application/csv",
-        )
-        with urlopen(request) as response:
-            imported = json.load(response)
-        self.assertEqual(imported["updated"], 1)
-        self.assertEqual(imported["inserted"], 0)
-        self.assertEqual(self.store.rows["3001"]["Title"], "Updated apartment")
-        self.assertEqual(self.store.rows["3001"]["Status"], "interested")
-
-    def test_bulk_rejects_wrong_content_type_and_invalid_csv_without_changes(self):
-        before = self.store.snapshot()
-        cases = [
-            (csv_bytes([listing("3001")]), "text/plain", 415),
-            (b"Posting ID,Interested\n3001,Y\n", "text/csv", 400),
-            (csv_bytes([listing("3001"), listing("3001")]), "text/csv", 400),
-        ]
-        for body, content_type, status in cases:
-            with self.subTest(content_type=content_type, status=status):
-                with self.assertRaises(HTTPError) as context:
-                    urlopen(self.request("/api/listings/bulk", body, content_type))
-                self.assertEqual(context.exception.code, status)
-                self.assertEqual(self.store.snapshot(), before)
-
     def test_status_requires_json_and_unknown_ids_return_conflict(self):
         with self.assertRaises(HTTPError) as context:
-            urlopen(self.request("/api/status", b"{}", "text/plain"))
+            self.opener.open(self.request("/api/status", b"{}", "text/plain"))
         self.assertEqual(context.exception.code, 415)
 
         with self.assertRaises(HTTPError) as context:
-            urlopen(self.status_request("missing", "interested"))
+            self.opener.open(self.status_request("missing", "interested"))
         self.assertEqual(context.exception.code, 409)
 
     def test_health_endpoint(self):
@@ -416,10 +530,10 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(payload, {"status": "ok"})
 
 
-class ZillowSyncApiTests(unittest.TestCase):
+class ZillowSyncApiTests(AuthenticatedTestCase):
     def setUp(self):
-        self.store = InMemoryStore([])
-        self.transport = FakeTransport({
+        store = InMemoryStore([])
+        transport = FakeTransport({
             "msg-1": fake_message(REAL_BODY),
             "msg-2": fake_message(
                 REAL_BODY.replace("5Xj398", "8Xy123")
@@ -428,23 +542,13 @@ class ZillowSyncApiTests(unittest.TestCase):
                 .replace("$4,300 per month", "$4,485 per month")
             ),
         })
-        self.server = DashboardServer(
-            ("127.0.0.1", 0), DashboardHandler, self.store,
-            zillow=ZillowService(self.store, self.transport, 600),
+        self.start_server(
+            store,
+            zillow=ZillowService(store, transport, 600),
         )
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.base_url = "http://127.0.0.1:{}".format(self.server.server_address[1])
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
 
     def test_post_sync_ingests_zillow_listings(self):
-        with urlopen(Request(
-            self.base_url + "/api/zillow/sync", data=b"", method="POST"
-        )) as response:
+        with self.opener.open(self.request("/api/zillow/sync")) as response:
             payload = json.load(response)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["inserted"], 2)
@@ -459,33 +563,42 @@ class ZillowSyncApiTests(unittest.TestCase):
         )
 
         # Repeated syncs are idempotent (alerts already marked seen).
-        with urlopen(Request(
-            self.base_url + "/api/zillow/sync", data=b"", method="POST"
-        )) as response:
+        with self.opener.open(self.request("/api/zillow/sync")) as response:
             payload = json.load(response)
         self.assertEqual(payload["candidates"], 0)
         self.assertEqual(payload["inserted"], 0)
 
     def test_get_sync_reports_status(self):
-        with urlopen(self.base_url + "/api/zillow/sync") as response:
+        with self.opener.open(self.base_url + "/api/zillow/sync") as response:
             payload = json.load(response)
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["gmailConfigured"])
         self.assertEqual(payload["pollSeconds"], 600)
 
     def test_sync_without_gmail_returns_service_unavailable(self):
+        store = InMemoryStore([])
         server = DashboardServer(
-            ("127.0.0.1", 0), DashboardHandler, self.store,
-            zillow=ZillowService(self.store, None),
+            ("127.0.0.1", 0), DashboardHandler, store,
+            zillow=ZillowService(store, None),
         )
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base_url = "http://127.0.0.1:{}".format(server.server_address[1])
+        jar = http.cookiejar.CookieJar()
+        opener = build_opener(HTTPCookieProcessor(jar))
         try:
+            auth.AuthService(store).bootstrap_accounts({
+                "JASH_PASSWORD": TEST_PASSWORD,
+                "JENIE_PASSWORD": JENIE_PASSWORD,
+            })
+            opener.open(Request(
+                base_url + "/api/login",
+                data=json.dumps({"username": "jash", "password": TEST_PASSWORD}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            ))
             with self.assertRaises(HTTPError) as context:
-                urlopen(Request(
-                    base_url + "/api/zillow/sync", data=b"", method="POST"
-                ))
+                opener.open(Request(base_url + "/api/zillow/sync", data=b"", method="POST"))
             self.assertEqual(context.exception.code, 503)
         finally:
             server.shutdown()

@@ -28,11 +28,28 @@ docker-compose up -d --build    # use `docker compose` if the plugin form is req
 Poll the health URL until it passes (the dashboard waits for MySQL's health
 check). If the dashboard runs on a custom `PORT`, use that port below.
 
-## 2. Trigger a Zillow sync
+## 2. Log in and trigger a Zillow sync
+
+All API routes except `/api/health` and `/api/login` require a session
+(the dashboard has app-level login since the networking rework). Log in
+once and reuse the cookie jar:
 
 ```bash
-curl --fail --silent -X POST http://127.0.0.1:8000/api/zillow/sync
+curl --fail --silent -c /tmp/apartments-cookies.txt -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"jash","password":"<JASH_PASSWORD>"}' \
+  http://127.0.0.1:8000/api/login
 ```
+
+Then trigger the sync:
+
+```bash
+curl --fail --silent -b /tmp/apartments-cookies.txt -X POST \
+  http://127.0.0.1:8000/api/zillow/sync
+```
+
+If the instance sets `PUBLIC_URL` (the PC's production deployment), add the
+matching Origin header to both requests: `-H 'Origin: https://apartments.uxj.io'`.
 
 On success you get JSON like:
 
@@ -56,7 +73,7 @@ The sync is idempotent: re-running it processes only alerts not yet seen.
 
 ## 3. Verify
 
-- `GET /api/zillow/sync` returns the last sync status.
+- `GET /api/zillow/sync` (with the cookie jar) returns the last sync status.
 - `GET /api/listings` (or the dashboard page) should contain the new rows
   with `"Source": "zillow"`, and the table's link column shows the Zillow
   favicon. The source filter can narrow the view to Zillow listings.
@@ -68,5 +85,7 @@ The sync is idempotent: re-running it processes only alerts not yet seen.
 - Zillow listings keep whatever workflow `Status` a re-ingestion finds
   (pending by default); re-alerts for the same property only update
   listing facts, never decisions or notes.
-- The Craigslist cron path is unaffected and continues to tag its listings
-  `source=craigslist`.
+- The background Zillow poller (`GMAIL_ZILLOW_POLL_SECONDS`) may already
+  have imported the alerts; the manual sync is idempotent either way.
+- The Craigslist scraper is embedded in the app now (hourly poll on the PC,
+  `POST /api/craigslist/sync` for a manual run); there is no cron job.

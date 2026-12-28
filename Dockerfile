@@ -13,8 +13,9 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY app.py email_service.py gmail.py zillow.py /app/
+COPY app.py auth.py craigslist.py email_service.py gmail.py zillow.py /app/
 COPY static /app/static
+COPY scripts/reset_password.py /app/scripts/reset_password.py
 
 RUN addgroup --system dashboard \
     && adduser --system --ingroup dashboard dashboard

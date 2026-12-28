@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """Small web server for the MySQL-backed apartment dashboard."""
 
-import csv
-import io
 import json
 import mimetypes
 import os
 import threading
 import time
-from datetime import timezone
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -16,7 +14,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import pymysql
 from pymysql.cursors import DictCursor
 
+import requests
+
+import auth
+import craigslist
 import gmail
+from auth import AuthStoreMixin, AuthService
 from email_service import (
     EmailService,
     EmailValidationError,
@@ -27,11 +30,9 @@ from zillow import ZillowService
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 MAX_REQUEST_BYTES = 1024 * 1024
-MAX_BULK_REQUEST_BYTES = 25 * 1024 * 1024
 INTERESTED_VALUES = {"1", "checked", "interested", "true", "x", "y", "yes"}
 FORM_STATUSES = {"interested", "uninterested"}
 DECISION_STATUSES = FORM_STATUSES | {"pending"}
-CSV_CONTENT_TYPES = {"application/csv", "text/csv"}
 
 # The CSV names remain the public API names used by the frontend. MySQL columns
 # use explicit, stable identifiers; all values remain text so imports are lossless.
@@ -69,14 +70,11 @@ FIELD_TO_COLUMN = {
     "Notes": "notes",
 }
 LISTING_FIELDS = tuple(FIELD_TO_COLUMN)
-# Workflow status is owned by /api/status, not by the scraper or bulk imports;
-# contact email and source are optional in imports so existing scraper CSVs
-# keep working (an absent/empty Source cell defaults to craigslist).
-OPTIONAL_CSV_FIELDS = ("Contact email", "Source")
+# Scraper-managed fields (everything except the dashboard-owned workflow
+# status). Used by bulk_upsert for Craigslist/Zillow ingestion; there is no
+# CSV import pipeline anymore (docs/plan-networking.md §1.9).
 ALLOWED_SOURCES = {"craigslist", "zillow"}
-CSV_FIELDS = tuple(
-    field for field in LISTING_FIELDS if field not in {"Status", *OPTIONAL_CSV_FIELDS}
-)
+CSV_FIELDS = tuple(field for field in LISTING_FIELDS if field != "Status")
 
 # Gmail outreach threads (docs/email-gmail.md). Outbound rows store the
 # identifiers Gmail assigns (message id, threadId, Message-ID header) so
@@ -167,64 +165,6 @@ def chunks(values, size=500):
         yield values[start:start + size]
 
 
-def parse_listings_csv(body):
-    """Validate scraper rows; legacy Interested/Status columns are ignored."""
-    try:
-        text = body.decode("utf-8-sig") if isinstance(body, bytes) else body
-        reader = csv.DictReader(io.StringIO(text, newline=""))
-        fieldnames = reader.fieldnames
-        if not fieldnames:
-            raise ValueError("The CSV must contain a header row.")
-
-        duplicates = sorted({name for name in fieldnames if fieldnames.count(name) > 1})
-        if duplicates:
-            raise ValueError("Duplicate CSV column(s): " + ", ".join(duplicates))
-        missing = [name for name in CSV_FIELDS if name not in fieldnames]
-        if missing:
-            raise ValueError("Missing CSV column(s): " + ", ".join(missing))
-        allowed_fields = set(CSV_FIELDS) | {"Interested", "Status", *OPTIONAL_CSV_FIELDS}
-        unknown = [name for name in fieldnames if name not in allowed_fields]
-        if unknown:
-            raise ValueError("Unknown CSV column(s): " + ", ".join(unknown))
-
-        optional_present = [name for name in OPTIONAL_CSV_FIELDS if name in fieldnames]
-
-        rows = []
-        seen_ids = set()
-        for line_number, source_row in enumerate(reader, start=2):
-            if None in source_row:
-                raise ValueError("CSV row {} has too many values.".format(line_number))
-            row = {name: source_row.get(name) or "" for name in CSV_FIELDS}
-            row.update(
-                {name: (source_row.get(name) or "").strip() for name in optional_present}
-            )
-            if (
-                "Source" in row and row["Source"]
-                and row["Source"].lower() not in ALLOWED_SOURCES
-            ):
-                raise ValueError(
-                    "CSV row {} has an unknown Source (use craigslist or zillow): {}".format(
-                        line_number, row["Source"]
-                    )
-                )
-            posting_id = row["Posting ID"].strip()
-            if not posting_id:
-                raise ValueError("CSV row {} has an empty Posting ID.".format(line_number))
-            if len(posting_id) > 128:
-                raise ValueError("CSV row {} has a Posting ID longer than 128 characters.".format(line_number))
-            if posting_id in seen_ids:
-                raise ValueError("Duplicate Posting ID in CSV: " + posting_id)
-            seen_ids.add(posting_id)
-            row["Posting ID"] = posting_id
-            rows.append(row)
-    except csv.Error as error:
-        raise ValueError("Malformed CSV: " + str(error)) from error
-
-    if not rows:
-        raise ValueError("The CSV must contain at least one listing.")
-    return rows
-
-
 class UnknownListingsError(ValueError):
     pass
 
@@ -233,7 +173,7 @@ class StatusTransitionError(ValueError):
     pass
 
 
-class ApartmentStore:
+class ApartmentStore(AuthStoreMixin):
     """MySQL persistence for listings and shortlist selections."""
 
     def __init__(self, connection_config=None):
@@ -241,10 +181,11 @@ class ApartmentStore:
         self._schema_sql = self._build_schema_sql()
         self._select_base_sql = self._build_select_sql()
         self._select_sql = self._select_base_sql + " ORDER BY `posting_id`"
+        self._listing_rows_sql = self._build_listing_rows_sql()
+        # CSV_FIELDS covers every scraper-managed column, including the
+        # optional Contact email and Source (empty values never erase stored
+        # ones — see _build_upsert_sql).
         self._upsert_sql = self._build_upsert_sql(CSV_FIELDS)
-        self._upsert_with_contact_sql = self._build_upsert_sql(
-            CSV_FIELDS + ("Contact email", "Source")
-        )
 
     @classmethod
     def from_environment(cls):
@@ -290,6 +231,9 @@ class ApartmentStore:
                 definition = "`{}` TEXT NOT NULL".format(column)
             definitions.append(definition)
         definitions.extend([
+            # Per-listing marker replacing the old cl_cache HTML cache: a
+            # detail page is fetched at most once per listing ever.
+            "`detail_parsed` DATETIME(6) NULL DEFAULT NULL",
             "`created_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
             "`updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) "
             "ON UPDATE CURRENT_TIMESTAMP(6)",
@@ -306,6 +250,18 @@ class ApartmentStore:
             for field, column in FIELD_TO_COLUMN.items()
         ]
         return "SELECT " + ", ".join(columns) + ", `updated_at` FROM listings"
+
+    @staticmethod
+    def _build_listing_rows_sql():
+        """Scraper-shaped rows: CSV field names plus the detail_parsed marker."""
+        columns = [
+            "`{}` AS `{}`".format(column, field)
+            for field, column in FIELD_TO_COLUMN.items()
+        ]
+        return (
+            "SELECT " + ", ".join(columns)
+            + ", `detail_parsed` AS `_detail_parsed` FROM listings ORDER BY `posting_id`"
+        )
 
     @staticmethod
     def _build_upsert_sql(fields):
@@ -330,8 +286,14 @@ class ApartmentStore:
                 )
             else:
                 assignments.append("`{0}`=VALUES(`{0}`)".format(column))
+        # Detail-page marker (replaces cl_cache): set once when a detail page
+        # was parsed, never cleared by later upserts without a marker.
+        assignments.append(
+            "`detail_parsed`=COALESCE(VALUES(`detail_parsed`), `detail_parsed`)"
+        )
         return (
-            "INSERT INTO listings (" + quoted_columns + ") VALUES (" + placeholders + ") "
+            "INSERT INTO listings (" + quoted_columns + ", `detail_parsed`) "
+            "VALUES (" + placeholders + ", %s) "
             "ON DUPLICATE KEY UPDATE " + ", ".join(assignments) + ", `updated_at`=UTC_TIMESTAMP(6)"
         )
 
@@ -346,6 +308,9 @@ class ApartmentStore:
                 cursor.execute(EMAIL_STATE_SCHEMA_SQL)
                 cursor.execute(EMAIL_SEEN_SCHEMA_SQL)
                 cursor.execute(ZILLOW_SEEN_SCHEMA_SQL)
+                cursor.execute(auth.USERS_SCHEMA_SQL)
+                cursor.execute(auth.SESSIONS_SCHEMA_SQL)
+                cursor.execute(auth.LOGIN_ATTEMPTS_SCHEMA_SQL)
 
     @staticmethod
     def _migrate_missing_columns(cursor):
@@ -367,6 +332,11 @@ class ApartmentStore:
                 cursor.execute(
                     "ALTER TABLE listings ADD COLUMN `{0}` TEXT NOT NULL".format(column)
                 )
+        if "detail_parsed" not in existing:
+            cursor.execute(
+                "ALTER TABLE listings ADD COLUMN `detail_parsed` DATETIME(6) "
+                "NULL DEFAULT NULL"
+            )
 
     @staticmethod
     def _migrate_emails_columns(cursor):
@@ -478,6 +448,23 @@ class ApartmentStore:
             "lastModified": utc_isoformat(last_modified),
         }
 
+    def listing_rows(self):
+        """All listings in scraper (CSV) field shape, plus _detail_parsed.
+
+        The embedded Craigslist scraper merges these rows with fresh search
+        results (fill_blanks semantics) and upserts the merged set back.
+        """
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(self._listing_rows_sql)
+                database_rows = cursor.fetchall()
+        rows = []
+        for database_row in database_rows:
+            row = dict(database_row)
+            row["_detail_parsed"] = utc_isoformat(row.pop("_detail_parsed"))
+            rows.append(row)
+        return rows
+
     def update_status(self, changes):
         """Set interest while a listing is pending, interested, or uninterested."""
         updates = {change["postingId"]: change["status"] for change in changes}
@@ -556,20 +543,23 @@ class ApartmentStore:
                         )
                         existing_ids.update(row["posting_id"] for row in cursor.fetchall())
 
-                    # "Contact email" and "Source" are optional in the CSV,
-                    # but always include them in the INSERT (as '' when absent)
-                    # so the NOT NULL columns are never omitted. An empty
-                    # Source defaults to craigslist (the scraper CSV path).
+                    # "Contact email" and "Source" are part of CSV_FIELDS;
+                    # an empty Source defaults to craigslist. The detail
+                    # marker (set by the Craigslist scraper once a detail
+                    # page has been parsed) is written as a naive UTC
+                    # datetime, and never cleared by later upserts.
                     values = []
                     for row in rows:
                         source = str(row.get("Source") or "").strip().lower()
                         if source not in ALLOWED_SOURCES:
                             source = "craigslist"
+                        record = {field: row.get(field, "") for field in CSV_FIELDS}
+                        record["Source"] = source
                         values.append(tuple(
-                            [row.get(field, "") for field in CSV_FIELDS]
-                            + [row.get("Contact email", ""), source]
+                            [record[field] for field in CSV_FIELDS]
+                            + [self._detail_marker(row.get("_detail_parsed"))]
                         ))
-                    upsert_sql = self._upsert_with_contact_sql
+                    upsert_sql = self._upsert_sql
                     for value_chunk in chunks(values):
                         cursor.executemany(upsert_sql, value_chunk)
                 connection.commit()
@@ -583,6 +573,22 @@ class ApartmentStore:
             "inserted": len(rows) - updated,
             "updated": updated,
         }
+
+    @staticmethod
+    def _detail_marker(value):
+        """'_detail_parsed' row value -> naive UTC datetime, or None."""
+        if not value:
+            return None
+        if isinstance(value, datetime):
+            parsed = value
+        else:
+            try:
+                parsed = datetime.fromisoformat(str(value))
+            except ValueError:
+                return None
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
 
     # -- email threads -----------------------------------------------------
 
@@ -797,7 +803,7 @@ class ApartmentStore:
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "ApartmentDashboard/2.0"
+    server_version = "ApartmentDashboard/3.0"
 
     def _security_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -810,12 +816,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         )
 
-    def _send_json(self, status, payload):
+    def _send_json(self, status, payload, set_cookie=None):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if set_cookie:
+            self.send_header("Set-Cookie", set_cookie)
         self._security_headers()
         self.end_headers()
         if self.command != "HEAD":
@@ -824,18 +832,101 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _send_error_json(self, status, message):
         self._send_json(status, {"error": message})
 
+    # -- authentication / CSRF -------------------------------------------
+
+    def _current_token(self):
+        """The session cookie's token, or None."""
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == auth.SESSION_COOKIE:
+                return value
+        return None
+
+    def _require_session(self):
+        """True when a valid session cookie is present; otherwise sends 401."""
+        try:
+            username = self.server.auth.session_user(self._current_token())
+        except (OSError, pymysql.MySQLError) as error:
+            self.log_error("Could not read sessions from MySQL: %s", error)
+            self._send_error_json(500, "Could not verify the session: " + str(error))
+            return False
+        if not username:
+            self._send_error_json(401, "Sign in to use the dashboard API.")
+            return False
+        return True
+
+    def _check_origin(self):
+        """CSRF defense (rivalry-style): non-GET/HEAD requests must carry an
+        Origin header exactly matching PUBLIC_URL. Dev (PUBLIC_URL unset)
+        skips the check entirely."""
+        public_url = self.server.public_url
+        if not public_url:
+            return True
+        if self.headers.get("Origin") == public_url:
+            return True
+        self._send_error_json(
+            403, "Forbidden: Origin header does not match the allowed origin."
+        )
+        return False
+
+    def _login(self):
+        try:
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                self._send_error_json(400, "Expected a JSON object with username and password.")
+                return
+            username = payload.get("username")
+            password = payload.get("password")
+            if not isinstance(username, str) or not isinstance(password, str):
+                self._send_error_json(400, "Username and password are required.")
+                return
+            token = self.server.auth.login(
+                username, password, ip=self.client_address[0]
+            )
+        except auth.InvalidCredentialsError:
+            self._send_error_json(401, "Invalid username or password.")
+        except auth.LoginRateLimitedError:
+            self._send_error_json(
+                429, "Too many attempts. Try again in a few minutes."
+            )
+        except (ValueError, TypeError, json.JSONDecodeError) as error:
+            self._send_error_json(400, "Invalid request: " + str(error))
+        except (OSError, pymysql.MySQLError) as error:
+            self.log_error("Could not log in against MySQL: %s", error)
+            self._send_error_json(500, "Could not sign in: " + str(error))
+        else:
+            cookie = (
+                "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}".format(
+                    auth.SESSION_COOKIE, token, auth.SESSION_MAX_AGE_SECONDS
+                )
+            )
+            if (self.server.public_url or "").lower().startswith("https://"):
+                cookie += "; Secure"
+            self._send_json(
+                200, {"ok": True}, set_cookie=cookie
+            )
+
+    def _logout(self):
+        token = self._current_token()
+        if token:
+            try:
+                self.server.auth.logout(token)
+            except (OSError, pymysql.MySQLError) as error:
+                self.log_error("Could not delete the session from MySQL: %s", error)
+                self._send_error_json(500, "Could not sign out: " + str(error))
+                return
+        expire_cookie = "{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0".format(
+            auth.SESSION_COOKIE
+        )
+        self._send_json(200, {"ok": True}, set_cookie=expire_cookie)
+
     def do_HEAD(self):
         self.do_GET()
 
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path == "/api/listings":
-            try:
-                self._send_json(200, self.server.store.snapshot())
-            except (OSError, pymysql.MySQLError) as error:
-                self.log_error("Could not read listings from MySQL: %s", error)
-                self._send_error_json(503, "Could not read listings from MySQL: " + str(error))
-            return
         if path == "/api/health":
             try:
                 self.server.store.health()
@@ -844,34 +935,57 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.log_error("MySQL health check failed: %s", error)
                 self._send_error_json(503, "MySQL is unavailable: " + str(error))
             return
-        if path == "/api/email/config":
-            self._send_json(200, self.server.emails.config_payload())
-            return
-        if path == "/api/emails/outreach":
-            try:
-                self._send_json(200, self.server.emails.outreach_status())
-            except (OSError, pymysql.MySQLError) as error:
-                self.log_error("Could not read outreach status from MySQL: %s", error)
-                self._send_error_json(500, "Could not read outreach status: " + str(error))
-            return
-        if path == "/api/zillow/sync":
-            self._send_json(200, self.server.zillow.status_payload())
-            return
-        if path == "/api/emails":
-            self._list_emails()
-            return
+        # Every other /api/* route requires a valid session; the static
+        # shell stays public and swaps to a login view on any 401.
         if path.startswith("/api/"):
+            if not self._require_session():
+                return
+            if path == "/api/listings":
+                try:
+                    self._send_json(200, self.server.store.snapshot())
+                except (OSError, pymysql.MySQLError) as error:
+                    self.log_error("Could not read listings from MySQL: %s", error)
+                    self._send_error_json(503, "Could not read listings from MySQL: " + str(error))
+                return
+            if path == "/api/email/config":
+                self._send_json(200, self.server.emails.config_payload())
+                return
+            if path == "/api/emails/outreach":
+                try:
+                    self._send_json(200, self.server.emails.outreach_status())
+                except (OSError, pymysql.MySQLError) as error:
+                    self.log_error("Could not read outreach status from MySQL: %s", error)
+                    self._send_error_json(500, "Could not read outreach status: " + str(error))
+                return
+            if path == "/api/zillow/sync":
+                self._send_json(200, self.server.zillow.status_payload())
+                return
+            if path == "/api/craigslist/status":
+                self._send_json(200, self.server.craigslist.status_payload())
+                return
+            if path == "/api/emails":
+                self._list_emails()
+                return
             self._send_error_json(404, "API endpoint not found.")
             return
         self._serve_static(path)
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        # CSRF: every non-GET/HEAD request (login included) must carry an
+        # Origin header exactly matching PUBLIC_URL when it is set.
+        if not self._check_origin():
+            return
+        if path == "/api/login":
+            self._login()
+            return
+        if path.startswith("/api/") and not self._require_session():
+            return
         if path in {"/api/status", "/api/interested"}:
             self._update_status()
             return
-        if path == "/api/listings/bulk":
-            self._bulk_import()
+        if path == "/api/logout":
+            self._logout()
             return
         if path == "/api/email/send":
             self._send_email()
@@ -881,6 +995,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/zillow/sync":
             self._sync_zillow()
+            return
+        if path == "/api/craigslist/sync":
+            self._sync_craigslist()
             return
         self._send_error_json(404, "API endpoint not found.")
 
@@ -908,30 +1025,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.log_error("Could not save status decisions to MySQL: %s", error)
             self._send_error_json(500, "Could not save selections: " + str(error))
 
-    def _bulk_import(self):
+    def _sync_craigslist(self):
         try:
-            content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-            if content_type not in CSV_CONTENT_TYPES:
-                self._send_error_json(415, "Content-Type must be text/csv.")
-                return
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > MAX_BULK_REQUEST_BYTES:
-                self._send_error_json(413, "CSV body is empty or exceeds 25 MiB.")
-                return
-            rows = parse_listings_csv(self.rfile.read(length))
-            result = self.server.store.bulk_upsert(rows)
-            snapshot = self.server.store.snapshot()
-            self._send_json(200, {
-                "ok": True,
-                **result,
-                "count": snapshot["count"],
-                "lastModified": snapshot["lastModified"],
-            })
-        except (ValueError, TypeError) as error:
-            self._send_error_json(400, "Invalid CSV: " + str(error))
+            self._send_json(200, self.server.craigslist.sync())
+        except craigslist.SyncInProgressError as error:
+            self._send_error_json(409, str(error))
+        except requests.RequestException as error:
+            self.log_error("Craigslist sync failed: %s", error)
+            self._send_error_json(502, "Craigslist sync failed: " + str(error))
         except (OSError, pymysql.MySQLError) as error:
-            self.log_error("Could not import CSV into MySQL: %s", error)
-            self._send_error_json(500, "Could not import listings: " + str(error))
+            self.log_error("Could not save Craigslist listings to MySQL: %s", error)
+            self._send_error_json(500, "Could not save listings: " + str(error))
 
     def _read_json_body(self):
         content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
@@ -1073,10 +1177,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, store, emails=None, zillow=None):
+    def __init__(self, address, handler, store, emails=None, zillow=None,
+                 craigslist_service=None, auth_service=None, public_url=None):
         self.store = store
         self.emails = emails if emails is not None else EmailService(store)
         self.zillow = zillow if zillow is not None else ZillowService(store)
+        self.craigslist = (
+            craigslist_service
+            if craigslist_service is not None
+            else craigslist.CraigslistService(store)
+        )
+        self.auth = auth_service if auth_service is not None else AuthService(store)
+        # When set (production), every non-GET/HEAD request must carry an
+        # Origin header exactly matching this URL (CSRF defense).
+        self.public_url = public_url
         super().__init__(address, handler)
 
 
@@ -1120,12 +1234,48 @@ def _zillow_poll_loop(service, interval):
         time.sleep(interval)
 
 
+def _craigslist_poll_loop(service, interval):
+    """Background Craigslist scraping (docs/plan-networking.md §1.9)."""
+    while True:
+        try:
+            result = service.sync()
+            print(
+                "Craigslist poll: {} inserted, {} existing, {} new this run".format(
+                    result["inserted"], result["updated"], result["newThisRun"]
+                ),
+                flush=True,
+            )
+        except craigslist.SyncInProgressError as error:
+            print("Craigslist poll skipped: " + str(error), flush=True)
+        except requests.RequestException as error:
+            print("Craigslist poll failed: " + str(error), flush=True)
+        except (OSError, pymysql.MySQLError) as error:
+            print("Craigslist poll could not reach MySQL: " + str(error), flush=True)
+        time.sleep(interval)
+
+
 def main():
     port = int(os.environ.get("PORT", "8000"))
     host = os.environ.get("HOST", "0.0.0.0")
     startup_timeout = int(os.environ.get("MYSQL_STARTUP_TIMEOUT", "90"))
     store = ApartmentStore.from_environment()
     store.wait_until_ready(timeout=startup_timeout)
+
+    # Login accounts bootstrap from the environment: missing accounts are
+    # created, existing ones are never reset (rivalry behavior).
+    auth_service = AuthService(store)
+    try:
+        for line in auth_service.bootstrap_accounts():
+            print(line, flush=True)
+    except ValueError as error:
+        print("Login account bootstrap skipped: " + str(error), flush=True)
+
+    # Production sets PUBLIC_URL (e.g. https://apartments.uxj.io): write
+    # requests must then carry a matching Origin header, and session cookies
+    # are marked Secure. Dev (unset) skips the origin check entirely.
+    public_url = os.environ.get("PUBLIC_URL", "").strip() or None
+    if public_url:
+        print("Origin check: non-GET requests require Origin: " + public_url, flush=True)
 
     transport = None
     poll_seconds = 0
@@ -1138,8 +1288,15 @@ def main():
     emails = EmailService(store, transport, poll_seconds or None)
     zillow_poll_seconds = int(os.environ.get("GMAIL_ZILLOW_POLL_SECONDS", "600"))
     zillow = ZillowService(store, transport, zillow_poll_seconds or None)
+    craigslist_poll_seconds = int(os.environ.get("CRAIGSLIST_POLL_SECONDS", "0"))
+    craigslist_service = craigslist.CraigslistService(
+        store, craigslist_poll_seconds or None
+    )
 
-    server = DashboardServer((host, port), DashboardHandler, store, emails, zillow)
+    server = DashboardServer(
+        (host, port), DashboardHandler, store, emails, zillow,
+        craigslist_service, auth_service, public_url,
+    )
     print("Apartment dashboard: http://{}:{}".format(host, port), flush=True)
     print(
         "MySQL: {}:{}/{}".format(
@@ -1168,6 +1325,18 @@ def main():
         print(
             "Zillow ingestion: every {} seconds; POST /api/zillow/sync to sync now.".format(
                 zillow_poll_seconds
+            ),
+            flush=True,
+        )
+    if craigslist_poll_seconds > 0:
+        threading.Thread(
+            target=_craigslist_poll_loop, args=(craigslist_service, craigslist_poll_seconds),
+            daemon=True, name="craigslist-poller",
+        ).start()
+        print(
+            "Craigslist scraping: every {} seconds; "
+            "POST /api/craigslist/sync to run now, GET /api/craigslist/status for state.".format(
+                craigslist_poll_seconds
             ),
             flush=True,
         )

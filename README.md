@@ -1,112 +1,238 @@
 # Apartment dashboard
 
-A Dockerized apartment dashboard backed by MySQL. The scraper's 27-column CSV format is used for bulk imports; workflow statuses and listing reads no longer depend on a CSV file.
+A Dockerized apartment dashboard backed by MySQL, with app-level login,
+embedded Craigslist scraping, Zillow alert ingestion, and Gmail outreach.
+The same container image runs in two places (mirroring rivalry-fitness):
 
-## Run MySQL and the dashboard
+- **Production (the PC):** exposed to the internet at
+  `https://apartments.uxj.io` through the PC's existing nginx reverse proxy,
+  scraping Craigslist hourly and polling Gmail.
+- **Development (the laptop):** loopback only, pollers off or on demand.
+
+## Quick start (development)
 
 ```bash
+cp .env.example .env && chmod 600 .env   # then edit: MySQL + account passwords
+docker network create frontend           # once, if it doesn't exist yet
 docker-compose up -d --build
 ```
 
-Open **http://localhost:8000**. Both the web port and MySQL port are bound to localhost only. The dashboard waits for MySQL's health check before starting. To use another web port:
+Open **http://localhost:8000** and sign in. `JASH_PASSWORD` / `JENIE_PASSWORD`
+bootstrap the two accounts (`jash`, `jenie`) on first start — they must be at
+least 12 characters and differ. Editing them later **never** resets an
+existing account; use `scripts/reset_password.py` (below) to change one.
+
+Development defaults: the app binds `127.0.0.1:${APP_PORT:-8000}`, MySQL
+binds `127.0.0.1:${MYSQL_PORT:-3306}`, `PUBLIC_URL` is unset (the origin
+check is off; plain curls work locally — login is still required), and the
+Craigslist poller is off unless `CRAIGSLIST_POLL_SECONDS` is set.
+
+> **Migrating an old volume:** MySQL only applies `MYSQL_PASSWORD` /
+> `MYSQL_ROOT_PASSWORD` when it initializes the data volume. If you had the
+> stack running before these variables existed, either put the previous
+> compose defaults in `.env`, or start fresh:
+> `docker-compose down -v && docker-compose up -d --build`. A fresh database
+> simply re-scrapes Craigslist on the next run.
+
+## Production deployment (the PC)
+
+1. **Clone and configure:**
+
+   ```bash
+   git clone https://github.com/JashLal/apartments && cd apartments
+   cp .env.example .env && chmod 600 .env
+   ```
+
+   In `.env`, set: strong unique MySQL passwords, `JASH_PASSWORD` and
+   `JENIE_PASSWORD`, `PUBLIC_URL=https://apartments.uxj.io`,
+   `CRAIGSLIST_POLL_SECONDS=3600`, and the Gmail OAuth credentials (copy
+   them from the laptop's `.env`, then remove them there — see
+   *Dev/production split* below).
+
+2. **Create the shared proxy network** (rivalry-fitness already uses it on
+   the PC — check with `docker network ls | grep frontend`):
+
+   ```bash
+   docker network create frontend   # only if missing
+   ```
+
+3. **Start the stack:** `docker compose up -d --build` (or `docker-compose`,
+   depending on the host). The dashboard joins the `frontend` network with
+   the alias `apartments`, so nginx can route to `http://apartments:8000`
+   over Docker DNS. The loopback port mapping stays for ops curls.
+
+4. **nginx vhost** — add a plain reverse-proxy server block next to the
+   rivalry vhost in the PC's nginx config (no basic auth; the app handles
+   login):
+
+   ```nginx
+   server {
+       listen 443 ssl;
+       server_name apartments.uxj.io;
+
+       # same cert setup the rivalry vhost already uses
+       ssl_certificate     /etc/nginx/...;
+       ssl_certificate_key /etc/nginx/...;
+
+       location / {
+           proxy_pass http://apartments:8000;   # resolves via Docker DNS
+           proxy_set_header Host              $host;
+           proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+       }
+   }
+   ```
+
+   Reload nginx: `nginx -t && nginx -s reload` (or
+   `docker compose exec nginx nginx -s reload`). Point the DNS record for
+   `apartments.uxj.io` at the PC (same pattern as the rivalry vhost).
+
+5. **Verify** (§2.5 of docs/plan-networking.md): `curl https://apartments.uxj.io/api/health`
+   returns ok; the site serves the login view; both accounts can sign in;
+   unauthenticated API calls return 401; a write POST without a matching
+   `Origin` header is rejected with 403; the first Craigslist run populates
+   listings (`GET /api/craigslist/status` after logging in); one outreach
+   send + reply match; one Zillow sync.
+
+### Ops commands on the PC
+
+Manual syncs need a session and — because `PUBLIC_URL` is set — a matching
+`Origin` header (loopback is a trusted path for the session check, but the
+origin check applies everywhere):
+
+```sh
+curl -c /tmp/apartments-cookies.txt -X POST \
+  -H 'Content-Type: application/json' -H 'Origin: https://apartments.uxj.io' \
+  -d '{"username":"jash","password":"<JASH_PASSWORD>"}' \
+  http://127.0.0.1:8000/api/login
+
+curl -b /tmp/apartments-cookies.txt -X POST \
+  -H 'Origin: https://apartments.uxj.io' \
+  http://127.0.0.1:8000/api/craigslist/sync
+```
+
+Or skip it — the hourly poller does the same work automatically.
+`GET /api/craigslist/status` reports the last run. `/api/health` stays
+public for the container healthcheck.
+
+### Password changes / recovery
 
 ```bash
-PORT=8080 docker-compose up -d --build
+docker compose exec dashboard python scripts/reset_password.py jash
 ```
 
-Then open `http://localhost:8080`. If your Docker installation uses the Compose plugin, replace `docker-compose` with `docker compose`.
+The password is read from stdin; the account's sessions are revoked. The
+in-app password change is deferred (see docs/plan-networking.md).
 
-MySQL data is stored in the `mysql-data` named volume. `docker-compose down` preserves it; `docker-compose down -v` deletes the database data.
-
-### Seed MySQL through the bulk API
-
-After the containers are healthy, import the existing file with a raw CSV request:
+### Backups
 
 ```bash
-curl --fail \
-  -H 'Content-Type: text/csv; charset=utf-8' \
-  --data-binary @resources/apartments.csv \
-  http://127.0.0.1:8000/api/listings/bulk
+scripts/backup_db.sh            # writes backups/apartments-<timestamp>.sql.gz
 ```
 
-The import is transactional and upserts by `Posting ID`. Every scraper-managed field is updated for existing IDs, new IDs are inserted, and database rows absent from the CSV are not deleted. All 27 scraper columns are required, but column order does not matter. Workflow `Status` is owned by the dashboard: imports preserve it for existing rows and initialize it to `pending` for new rows. For backwards compatibility, legacy `Interested` and `Status` columns are accepted but ignored. Empty CSVs, duplicate posting IDs, unknown columns, and malformed rows are rejected without changing the database. The request body limit is 25 MiB.
+Schedule it on the PC (cron/systemd timer) and copy the dumps off the
+machine (the script prints an example `scp` line).
 
-Example response:
+## Dev/production split
 
-```json
-{
-  "ok": true,
-  "imported": 194,
-  "inserted": 194,
-  "updated": 0,
-  "count": 194,
-  "lastModified": "2026-12-26T22:00:00+00:00"
-}
-```
-
-Re-run the same command after the scraper produces a new CSV to insert new listings and apply the scraper's updates to old listings without changing workflow statuses.
+Only the production instance should touch the real Gmail account and scrape
+Craigslist, to avoid double sends, competing `historyId` state, and
+duplicate scraping. While the **laptop** remains the only running instance,
+its `.env` may keep the pollers on; once the **PC** is live, the laptop's
+`.env` should set `CRAIGSLIST_POLL_SECONDS=0`, `GMAIL_POLL_SECONDS=0`,
+`GMAIL_ZILLOW_POLL_SECONDS=0` (or unset the `GMAIL_*` variables) and remove
+the Gmail OAuth credentials — the PC's `.env` carries them instead. Manual
+triggers (`POST /api/craigslist/sync`, `POST /api/zillow/sync`) still work
+on demand for testing (log in first).
 
 ## Features
 
+- **Login** (`jash` / `jenie`): session cookies (`HttpOnly`,
+  `SameSite=Strict`, `Secure` in production), 365-day sliding expiry,
+  login rate limiting (10 per account / 60 per IP per 15 minutes), generic
+  401s (no account enumeration).
+- **Craigslist scraping, embedded:** an in-app poller
+  (`CRAIGSLIST_POLL_SECONDS`, hourly on the PC) searches Craigslist (SF,
+  studio/1BR ≤ $4,500, ≥ 450 sqft, dogs OK, 4.2 mi around 37.7642,
+  -122.4532), fetches each posting's detail page once ever (a
+  `detail_parsed` marker in MySQL replaces the old HTML cache), and merges
+  into MySQL with fill-only semantics: blank/"Not listed" cells get filled,
+  nothing is ever overwritten, and `Notes` is never touched. Workflow
+  statuses are owned by the dashboard and preserved. Status via
+  `GET /api/craigslist/status`, manual run via `POST /api/craigslist/sync`.
+- **Zillow ingestion** (optional, `docs/zillow.md`): rental-alert emails
+  from `rental-instant-updates@mail.zillow.com` are parsed into listings
+  with `source=zillow` — background poll (`GMAIL_ZILLOW_POLL_SECONDS`) or
+  `POST /api/zillow/sync`.
 - Sort by date added, availability date, or square footage, in either direction.
 - Filter by one or more workflow statuses, source (Craigslist or Zillow), tier, neighborhood, base rent, and total monthly rent. A text search is also included.
-- See color-coded status pills: pending (grey), interested (green), in progress (yellow), and unavailable or uninterested (red).
-- Choose Interested or Uninterested while a listing is pending, interested, or uninterested. In-progress and unavailable listings lock the dropdown.
-- See a compact listing table; select a row or its title to see every imported field, including address and pricing.
-- Open the original Craigslist or Zillow listing in a new tab via the source favicon in each row.
-- Draft decisions for multiple listings, then click **Submit decisions** to save them in one MySQL transaction.
-- Refresh from MySQL after running a bulk import. Unsaved drafts are protected by a confirmation prompt.
-- **Gmail outreach** (optional, `docs/email-gmail.md`): quick-send landlord emails from a confirmation dialog on each listing row (recipient, Cc, and body are pre-filled and editable), and matched replies appear in the outreach thread modal automatically. Sending outreach moves the listing to `in progress`. Outbound and matched inbound mail are labeled `Apartments` in Gmail.
-- **Zillow ingestion** (optional, `docs/zillow.md`): rental-alert emails from `rental-instant-updates@mail.zillow.com` are parsed into listings (price, beds, baths, pets, address, link) with `source=zillow` — either on a background poll (`GMAIL_ZILLOW_POLL_SECONDS`) or via `POST /api/zillow/sync`.
+- Color-coded status pills; Interested/Uninterested decisions while a listing is pending, interested, or uninterested; in-progress and unavailable listings lock the dropdown.
+- Draft decisions for multiple listings, then **Submit decisions** to save them in one MySQL transaction.
+- **Gmail outreach** (optional, `docs/email-gmail.md`): quick-send landlord
+  emails from a confirmation dialog on each listing row (recipient, Cc, and
+  body are pre-filled and editable), and matched replies appear in the
+  outreach thread modal automatically. Sending outreach moves the listing
+  to `in progress`. Outbound and matched inbound mail are labeled
+  `Apartments` in Gmail.
 
-Availability dates are displayed exactly as imported. For sorting, common formats such as `now`, `12/21/26`, `12/23`, `dec 29`, and `January 9, 2027` are normalized. Missing or unrecognized dates always appear at the end.
+## Security model
+
+Three layers, matching rivalry-fitness (details in docs/plan-networking.md):
+
+1. **Session auth** — who may talk to the app. All `/api/*` routes require
+   a valid session except `/api/login` and `/api/health`. The static shell
+   is public; the frontend swaps to a login view on any 401.
+2. **Origin check (CSRF)** — which websites may trigger writes. When
+   `PUBLIC_URL` is set, every non-GET/HEAD request must carry an `Origin`
+   header exactly matching it, else 403. Unset (dev) skips the check.
+3. **`SameSite=Strict` cookies** — browsers won't send the session cookie
+   cross-site in the first place.
+
+Plus container hardening in compose: `init: true`, `read_only: true` with a
+`/tmp` tmpfs, `cap_drop: ALL`, `no-new-privileges`, non-root user, and
+`json-file` log rotation (10m × 3) on both services. The app never publishes
+directly to the internet — it binds loopback, and the HTTPS reverse proxy
+owns ports 80/443.
 
 ## Configuration
 
-Compose uses these local-development defaults:
+Everything lives in `.env` (see `.env.example` for annotated placeholders):
 
-| Setting | Default |
-| --- | --- |
-| `MYSQL_DATABASE` | `apartments` |
-| `MYSQL_USER` | `apartments` |
-| `MYSQL_PASSWORD` | `apartments` |
-| `MYSQL_ROOT_PASSWORD` | `apartments-root` |
-| `MYSQL_PORT` (host) | `3306` |
-| `PORT` (dashboard host) | `8000` |
-| `GMAIL_OAUTH_CLIENT_ID` / `GMAIL_OAUTH_CLIENT_SECRET` | unset (outreach disabled) |
-| `GMAIL_OAUTH_REFRESH_TOKEN` | unset (outreach disabled) |
-| `GMAIL_FROM_ADDRESS` | unset (outreach disabled) |
-| `GMAIL_POLL_SECONDS` | `60` (`0` disables polling) |
+| Setting | Default | Notes |
+| --- | --- | --- |
+| `MYSQL_DATABASE` / `MYSQL_USER` | `apartments` | |
+| `MYSQL_PASSWORD` / `MYSQL_ROOT_PASSWORD` | — | **required** (compose refuses to start) |
+| `MYSQL_PORT` (host) | `3306` | loopback bind only |
+| `APP_BIND` / `APP_PORT` | `127.0.0.1` / `8000` | loopback bind only |
+| `JASH_PASSWORD` / `JENIE_PASSWORD` | unset | bootstrap the two accounts (≥12 chars, must differ); never reset existing ones |
+| `PUBLIC_URL` | unset | e.g. `https://apartments.uxj.io`; enables the origin check and `Secure` cookies |
+| `CRAIGSLIST_POLL_SECONDS` | `0` | embedded scraper interval |
+| `GMAIL_OAUTH_CLIENT_ID` / `GMAIL_OAUTH_CLIENT_SECRET` / `GMAIL_OAUTH_REFRESH_TOKEN` / `GMAIL_FROM_ADDRESS` | unset | Gmail outreach + Zillow ingestion disabled without them |
+| `GMAIL_POLL_SECONDS` | `60` | `0` disables reply polling |
+| `GMAIL_ZILLOW_POLL_SECONDS` | `600` | `0` disables Zillow alert polling |
+| `GMAIL_SYNC_QUERY` | unset | override the inbound fallback search query |
 
-Set passwords through a local `.env` file for any non-local deployment. The MySQL container exposes `127.0.0.1:3306` by default for local administration; remove its `ports` section if only the dashboard should have network access.
+## Gmail setup
 
-## Gmail outreach
+One-time setup (details in `docs/email-gmail.md`): create a GCP project,
+enable the Gmail API, configure an External OAuth consent screen with
+`gmail.send` + `gmail.modify` scopes, add your address as a test user,
+create a **Desktop app** OAuth client, then:
 
-The dashboard can send and receive landlord email through the Gmail API using your own account (`docs/email-gmail.md` for the full design). One-time setup:
+```bash
+GMAIL_OAUTH_CLIENT_ID=... GMAIL_OAUTH_CLIENT_SECRET=... \
+  python3 scripts/gmail_auth.py
+```
 
-1. **GCP console** (~30 minutes, see `docs/email-gmail.md` for the detailed checklist): create a project, enable the Gmail API, configure an External OAuth consent screen with the `gmail.send` + `gmail.modify` scopes, add your own address as a test user, and create a **Desktop app** OAuth client.
-2. **Authorize once** — this opens a browser, captures a refresh token, and verifies it against `users/me/profile`:
+Store the resulting credentials in `.env` and restart the stack. While the
+consent screen is in **Testing** status, refresh tokens expire after 7
+days: re-run the bootstrap weekly, or publish the app to production (free,
+harmless "unverified app" banner for single-user use) for a durable token.
 
-   ```bash
-   GMAIL_OAUTH_CLIENT_ID=... GMAIL_OAUTH_CLIENT_SECRET=... \
-     python3 scripts/gmail_auth.py
-   ```
-
-3. **Store the credentials** in `.env` (gitignored) and rebuild:
-
-   ```dotenv
-   GMAIL_OAUTH_CLIENT_ID=...
-   GMAIL_OAUTH_CLIENT_SECRET=...
-   GMAIL_OAUTH_REFRESH_TOKEN=...
-   GMAIL_FROM_ADDRESS=jlal170700@gmail.com
-   GMAIL_POLL_SECONDS=60
-   ```
-
-4. `docker-compose up -d --build`, then open any listing's details dialog — the **Email thread** section appears with a compose form.
-
-While the consent screen is in **Testing** status, refresh tokens expire after 7 days: either re-run the bootstrap script weekly, or publish the app to production (free; shows an "unverified app" banner that is harmless for single-user use) to make the token durable.
-
-Receiving works by polling — and it only ever *reads* mail the app can attribute to its own sends. The steady-state path is `history.list`: a cheap incremental call that returns new message ids + thread ids (no content); the app fetches full content only for threads it sent to. The broad `from:-me newer_than:7d` header scan is only a fallback for the first run (or after long offline) — it excludes Gmail's bulk categories (`-category:promotions` etc.) so only person-to-person mail is examined, and every message it rejects is recorded in the `email_seen` table so it is never fetched again. Until the first outreach email is sent, no scan runs at all. A background thread (interval `GMAIL_POLL_SECONDS`, `0` disables) drives the loop, capped at 50 candidates per pass to stay inside Gmail's per-minute quota. Replies match a stored outbound `Message-ID` (`In-Reply-To`/`References`) or the Gmail `threadId`; personal mail that does not match is never stored or modified. Set `GMAIL_SYNC_QUERY` to override the fallback query. `POST /api/emails/sync` triggers a sync on demand. An `Apartments` label is applied to outbound sends and matched replies, and the stored `historyId` makes later polls incremental.
+Inbound polling only ever *reads* mail the app can attribute to its own
+sends: `history.list` incremental sync in steady state, a scoped
+`from:-me newer_than:7d` header scan as fallback, matching by stored
+`Message-ID`/thread id. Everything else is marked seen and never stored.
 
 ## Run the dashboard without Docker
 
@@ -117,7 +243,10 @@ python3 -m pip install -r requirements.txt
 python3 app.py
 ```
 
-Start only MySQL with `docker-compose up -d mysql` to use the default local connection settings. `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`, `PORT`, and `HOST` can override the defaults. The app creates the `listings` table if it does not exist.
+`MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER`,
+`MYSQL_PASSWORD`, `PORT`, and `HOST` can override the defaults; the app
+creates its tables if they do not exist. `JASH_PASSWORD`/`JENIE_PASSWORD`,
+`PUBLIC_URL`, and `CRAIGSLIST_POLL_SECONDS` work the same as in compose.
 
 ## Tests
 
@@ -126,12 +255,24 @@ python3 -m unittest discover -s tests -v
 node --check static/app.js
 ```
 
-The unit tests cover CSV validation, HTTP behavior with an in-memory store, and the Gmail outreach flow (send, reply threading, and the scoped inbound polling) with a fake transport. The Docker seed workflow and API queries exercise the actual MySQL store.
+The unit tests cover login/session/rate-limit/origin-check behavior, the
+HTTP API with an in-memory store, the embedded Craigslist merge logic with
+injected fetchers, and the Gmail outreach flow (send, reply threading,
+scoped inbound polling) with a fake transport.
 
 ## API
 
+All routes except `/api/login` and `/api/health` require a valid session
+cookie. When `PUBLIC_URL` is set, non-GET/HEAD requests additionally need
+an `Origin` header matching it exactly.
+
+- `POST /api/login` — `{"username": "...", "password": "..."}`; sets the
+  session cookie. Generic 401 on bad credentials; 429 when rate-limited.
+- `POST /api/logout` — deletes the session and expires the cookie.
+- `GET /api/health` — checks the web process and its MySQL connection (public).
 - `GET /api/listings` — current MySQL rows and saved interested IDs.
-- `POST /api/status` — atomically set `interested` or `uninterested` when the current status is pending, interested, or uninterested. Requests for in-progress or unavailable listings are rejected without applying any changes. Example:
+- `POST /api/status` — atomically set `interested` or `uninterested` while
+  the current status is pending, interested, or uninterested. Example:
 
   ```json
   {
@@ -142,23 +283,20 @@ The unit tests cover CSV validation, HTTP behavior with an in-memory store, and 
   }
   ```
 
-- `POST /api/interested` — legacy boolean adapter for `/api/status`; `true` maps to interested and `false` to uninterested.
-- `POST /api/listings/bulk` — transactionally insert or update listings from a raw `text/csv` or `application/csv` request body without changing workflow statuses.
-- `GET /api/health` — checks both the web process and its MySQL connection.
-- `GET /api/email/config` — whether Gmail outreach is configured, the sending address, poll interval, and the last sync status.
-- `GET /api/emails/outreach` — posting ids that already have at least one outbound outreach email (drives the greyed-out Send buttons).
-- `GET /api/emails?postingId=...` — one listing's email thread (outbound + matched inbound), oldest first.
-- `POST /api/email/send` — send one outreach or reply. `postingId` and `to` are required (`mailto:` prefixes are accepted); `cc` is an optional comma-separated list (empty string sends without a Cc header); omit `subject`/`body` to use the generated outreach template, and pass `replyToEmailId` to reply within an existing thread (sets `In-Reply-To`/`References` and reuses the Gmail thread). A successful send also moves a pending/interested/uninterested listing to `in progress`. Example:
-
-  ```json
-  {
-    "postingId": "8021233785",
-    "to": "landlord@example.com",
-    "cc": "nguyen.jenie@gmail.com",
-    "subject": "Apartment inquiry — Sunny studio",
-    "body": "Hi, is this still available?"
-  }
-  ```
-
-  Errors: `400` invalid payload, `409` unknown posting ID, `503` Gmail not configured, `502` Gmail API failure.
-- `POST /api/emails/sync` — run one inbound polling pass immediately; returns `{"ok": true, "newMessages": n, "candidates": m}`.
+- `POST /api/interested` — legacy boolean adapter for `/api/status`.
+- `GET /api/craigslist/status` — last Craigslist run (time, counts, error).
+- `POST /api/craigslist/sync` — run a full Craigslist scrape now; 409 if
+  one is already in progress.
+- `GET /api/zillow/sync` / `POST /api/zillow/sync` — Zillow alert ingestion
+  status / one pass on demand.
+- `GET /api/email/config` — whether Gmail outreach is configured, the
+  sending address, poll interval, and the last sync status.
+- `GET /api/emails/outreach` — posting ids with at least one outbound email.
+- `GET /api/emails?postingId=...` — one listing's email thread, oldest first.
+- `POST /api/email/send` — send one outreach or reply. `postingId` and `to`
+  are required (`mailto:` prefixes accepted); `cc` is an optional
+  comma-separated list; omit `subject`/`body` for the generated template;
+  `replyToEmailId` replies within an existing thread. Moves the listing to
+  `in progress`. Errors: 400 invalid payload, 409 unknown posting id, 503
+  Gmail not configured, 502 Gmail API failure.
+- `POST /api/emails/sync` — run one inbound polling pass immediately.

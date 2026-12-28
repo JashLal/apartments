@@ -68,6 +68,7 @@
     quickSendId: null,
     quickSendReplyTo: null,
     quickSendSending: false,
+    authenticated: false,
   };
 
   const elements = {
@@ -137,6 +138,13 @@
     outreachSyncNote: document.getElementById("outreach-sync-note"),
     toast: document.getElementById("toast"),
     toastMessage: document.getElementById("toast-message"),
+    loginView: document.getElementById("login-view"),
+    loginForm: document.getElementById("login-form"),
+    loginUsername: document.getElementById("login-username"),
+    loginPassword: document.getElementById("login-password"),
+    loginError: document.getElementById("login-error"),
+    loginSubmit: document.getElementById("login-submit"),
+    logoutButton: document.getElementById("logout-button"),
   };
 
   let toastTimer;
@@ -716,6 +724,73 @@
     renderListings();
   }
 
+  // -- authentication ----------------------------------------------------
+
+  class UnauthorizedError extends Error {}
+
+  function showLogin() {
+    state.authenticated = false;
+    elements.loginView.hidden = false;
+    elements.logoutButton.hidden = true;
+    if (!elements.loginUsername.value) elements.loginUsername.focus();
+    else elements.loginPassword.focus();
+  }
+
+  function showApp() {
+    state.authenticated = true;
+    elements.loginView.hidden = true;
+    elements.logoutButton.hidden = false;
+  }
+
+  async function requestJson(url, options = {}) {
+    const response = await fetch(url, { cache: "no-store", ...options });
+    if (response.status === 401) {
+      showLogin();
+      throw new UnauthorizedError("Sign in to continue.");
+    }
+    return responseJson(response);
+  }
+
+  async function submitLogin(event) {
+    event.preventDefault();
+    const username = elements.loginUsername.value.trim();
+    const password = elements.loginPassword.value;
+    if (!username || !password) {
+      elements.loginError.textContent = "Enter a username and password.";
+      elements.loginError.hidden = false;
+      return;
+    }
+    elements.loginError.hidden = true;
+    elements.loginSubmit.disabled = true;
+    try {
+      await requestJson("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      showApp();
+      elements.loginForm.reset();
+      loadEmailConfig();
+      loadOutreachStatus();
+      loadListings();
+    } catch (error) {
+      if (error instanceof UnauthorizedError) return;
+      elements.loginError.textContent = error.message || "Sign in failed.";
+      elements.loginError.hidden = false;
+    } finally {
+      elements.loginSubmit.disabled = false;
+    }
+  }
+
+  async function logout() {
+    try {
+      await requestJson("/api/logout", { method: "POST" });
+    } catch (_error) {
+      // The session is gone either way; fall through to the login view.
+    }
+    showLogin();
+  }
+
   async function responseJson(response) {
     let payload;
     try {
@@ -741,8 +816,7 @@
     if (!state.loaded) elements.loadingMessage.hidden = false;
 
     try {
-      const response = await fetch("/api/listings", { cache: "no-store" });
-      const payload = await responseJson(response);
+      const payload = await requestJson("/api/listings");
       applyData(payload);
       elements.loadingMessage.hidden = true;
       elements.errorMessage.hidden = true;
@@ -750,6 +824,7 @@
       loadOutreachStatus();
     } catch (error) {
       elements.loadingMessage.hidden = true;
+      if (error instanceof UnauthorizedError) return;
       if (!state.loaded) {
         elements.tableShell.hidden = true;
         elements.tableFooter.hidden = true;
@@ -776,15 +851,15 @@
     let errorMessage = "";
 
     try {
-      const response = await fetch("/api/status", {
+      const payload = await requestJson("/api/status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ changes }),
       });
-      const payload = await responseJson(response);
       applyData(payload);
       successMessage = `${changes.length} ${plural(changes.length, "decision")} saved to MySQL.`;
     } catch (error) {
+      if (error instanceof UnauthorizedError) return;
       errorMessage = error.message;
     } finally {
       state.saving = false;
@@ -812,9 +887,9 @@
 
   async function loadEmailConfig() {
     try {
-      const response = await fetch("/api/email/config", { cache: "no-store" });
-      state.emailConfig = await responseJson(response);
-    } catch (_error) {
+      state.emailConfig = await requestJson("/api/email/config");
+    } catch (error) {
+      if (error instanceof UnauthorizedError) return;
       state.emailConfig = { gmailConfigured: false };
     }
     renderListings();
@@ -826,10 +901,10 @@
 
   async function loadOutreachStatus() {
     try {
-      const response = await fetch("/api/emails/outreach", { cache: "no-store" });
-      const payload = await responseJson(response);
+      const payload = await requestJson("/api/emails/outreach");
       state.outreachSent = new Set(payload.postingIds || []);
-    } catch (_error) {
+    } catch (error) {
+      if (error instanceof UnauthorizedError) return;
       state.outreachSent = new Set();
     }
     renderListings();
@@ -969,14 +1044,14 @@
     let successMessage = "";
     let errorMessage = "";
     try {
-      const response = await fetch("/api/email/send", {
+      await requestJson("/api/email/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      await responseJson(response);
       successMessage = `Email sent to ${payload.to}.`;
     } catch (error) {
+      if (error instanceof UnauthorizedError) return;
       errorMessage = error.message;
     } finally {
       state.quickSendSending = false;
@@ -1024,16 +1099,14 @@
   async function loadOutreachEmails(postingId) {
     const request = ++state.outreachRequest;
     try {
-      const response = await fetch(
+      const payload = await requestJson(
         `/api/emails?postingId=${encodeURIComponent(postingId)}`,
-        { cache: "no-store" },
       );
-      const payload = await responseJson(response);
       if (request !== state.outreachRequest || state.outreachId !== postingId) return;
       state.outreachEmails = payload.emails || [];
       renderOutreachThread();
     } catch (error) {
-      if (request !== state.outreachRequest) return;
+      if (request !== state.outreachRequest || error instanceof UnauthorizedError) return;
       state.outreachEmails = [];
       renderOutreachThread();
       showToast(`Couldn’t load the outreach thread: ${error.message}`, true);
@@ -1213,6 +1286,9 @@
     if (!elements.statusFilter.contains(event.target)) elements.statusFilter.open = false;
     if (!elements.sourceFilter.contains(event.target)) elements.sourceFilter.open = false;
   });
+
+  elements.loginForm.addEventListener("submit", submitLogin);
+  elements.logoutButton.addEventListener("click", () => { logout(); });
 
   window.addEventListener("beforeunload", (event) => {
     if (!pendingChanges().length) return;

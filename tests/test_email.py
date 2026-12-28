@@ -1,13 +1,15 @@
 import base64
+import http.cookiejar
 import json
 import threading
 import unittest
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, HTTPCookieProcessor, urlopen
 
+import auth
 import gmail
 from app import DashboardHandler, DashboardServer, EmailService
-from test_app import InMemoryStore, listing
+from test_app import TEST_PASSWORD, InMemoryStore, listing
 
 
 class FakeTransport:
@@ -166,6 +168,20 @@ class EmailOutreachTests(unittest.TestCase):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base_url = "http://127.0.0.1:{}".format(self.server.server_address[1])
+        # Sign in once (all /api routes except /api/login and /api/health
+        # require a session) and reuse the cookie jar for every request.
+        auth.AuthService(self.store).bootstrap_accounts({
+            "JASH_PASSWORD": TEST_PASSWORD,
+            "JENIE_PASSWORD": "second-staple-battery",
+        })
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = build_opener(HTTPCookieProcessor(self.jar))
+        self.opener.open(Request(
+            self.base_url + "/api/login",
+            data=json.dumps({"username": "jash", "password": TEST_PASSWORD}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        ))
 
     def tearDown(self):
         self.server.shutdown()
@@ -182,7 +198,7 @@ class EmailOutreachTests(unittest.TestCase):
 
     def post_json(self, path, payload):
         request = self.request(path, json.dumps(payload).encode("utf-8"))
-        with urlopen(request) as response:
+        with self.opener.open(request) as response:
             return json.load(response)
 
     def send_outreach(self, posting_id="2001", to="l@example.com", **extra):
@@ -193,7 +209,7 @@ class EmailOutreachTests(unittest.TestCase):
     def test_sync_skips_mailbox_scan_before_any_outreach_exists(self):
         # Nothing has been sent yet, so no scan can match: the transport must
         # not be called at all.
-        with urlopen(self.request("/api/emails/sync")) as response:
+        with self.opener.open(self.request("/api/emails/sync")) as response:
             result = json.load(response)
         self.assertEqual(
             result,
@@ -205,12 +221,12 @@ class EmailOutreachTests(unittest.TestCase):
         # After the first send, the fallback query runs and matches.
         self.send_outreach()
         self.transport.search_results = []
-        with urlopen(self.request("/api/emails/sync")) as response:
+        with self.opener.open(self.request("/api/emails/sync")) as response:
             result = json.load(response)
         self.assertEqual(self.transport.search_calls, 1)
 
     def test_email_config_and_unconfigured_sync(self):
-        with urlopen(self.base_url + "/api/email/config") as response:
+        with self.opener.open(self.base_url + "/api/email/config") as response:
             config = json.load(response)
         self.assertTrue(config["gmailConfigured"])
         self.assertEqual(config["fromAddress"], "jlal170700@gmail.com")
@@ -224,10 +240,21 @@ class EmailOutreachTests(unittest.TestCase):
         thread.start()
         try:
             base = "http://127.0.0.1:{}".format(unconfigured.server_address[1])
-            with urlopen(base + "/api/email/config") as response:
+            auth.AuthService(unconfigured_store).bootstrap_accounts({
+                "JASH_PASSWORD": TEST_PASSWORD,
+            })
+            jar = http.cookiejar.CookieJar()
+            opener = build_opener(HTTPCookieProcessor(jar))
+            opener.open(Request(
+                base + "/api/login",
+                data=json.dumps({"username": "jash", "password": TEST_PASSWORD}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            ))
+            with opener.open(base + "/api/email/config") as response:
                 self.assertFalse(json.load(response)["gmailConfigured"])
             with self.assertRaises(HTTPError) as context:
-                urlopen(Request(base + "/api/emails/sync", data=b""))
+                opener.open(Request(base + "/api/emails/sync", data=b""))
             self.assertEqual(context.exception.code, 503)
         finally:
             unconfigured.shutdown()
@@ -266,13 +293,13 @@ class EmailOutreachTests(unittest.TestCase):
         self.assertEqual(row["message_id_header"], "<out-1@mail.gmail.com>")
         self.assertIn(("gm-out-1", "LabelId_Apartments"), self.transport.labeled)
 
-        with urlopen(self.base_url + "/api/emails?postingId=2001") as response:
+        with self.opener.open(self.base_url + "/api/emails?postingId=2001") as response:
             thread_view = json.load(response)
         self.assertEqual(len(thread_view["emails"]), 1)
         self.assertEqual(thread_view["emails"][0]["subject"], email["subject"])
 
         with self.assertRaises(HTTPError) as context:
-            urlopen(self.base_url + "/api/emails")
+            self.opener.open(self.base_url + "/api/emails")
         self.assertEqual(context.exception.code, 400)
 
     def test_send_with_cc_sets_in_progress_and_outreach_status(self):
@@ -291,7 +318,7 @@ class EmailOutreachTests(unittest.TestCase):
         # Outreach sent: the listing moves to "in progress" and is reported
         # by the outreach-status endpoint so the UI can grey out Send.
         self.assertEqual(self.store.rows["2001"]["Status"], "in progress")
-        with urlopen(self.base_url + "/api/emails/outreach") as response:
+        with self.opener.open(self.base_url + "/api/emails/outreach") as response:
             status = json.load(response)
         self.assertEqual(status, {"ok": True, "postingIds": ["2001"]})
 
@@ -299,7 +326,7 @@ class EmailOutreachTests(unittest.TestCase):
         self.store.rows["2002"]["Status"] = "unavailable"
         self.send_outreach(posting_id="2002")
         self.assertEqual(self.store.rows["2002"]["Status"], "unavailable")
-        with urlopen(self.base_url + "/api/emails/outreach") as response:
+        with self.opener.open(self.base_url + "/api/emails/outreach") as response:
             status = json.load(response)
         self.assertEqual(status["postingIds"], ["2001", "2002"])
 
@@ -339,7 +366,7 @@ class EmailOutreachTests(unittest.TestCase):
         self.transport.messages["gm-in-9"] = unrelated
         self.transport.search_results = ["gm-in-1", "gm-in-9"]
 
-        with urlopen(self.request("/api/emails/sync")) as response:
+        with self.opener.open(self.request("/api/emails/sync")) as response:
             result = json.load(response)
         self.assertTrue(result["ok"])
         self.assertEqual(result["newMessages"], 1)
@@ -359,7 +386,7 @@ class EmailOutreachTests(unittest.TestCase):
         self.assertIn("gm-in-9", self.store.seen)
 
         # A second sync finds nothing new (dedupe by Gmail message id).
-        with urlopen(self.request("/api/emails/sync")) as response:
+        with self.opener.open(self.request("/api/emails/sync")) as response:
             result = json.load(response)
         self.assertEqual(result["newMessages"], 0)
         self.assertEqual(result["candidates"], 0)
@@ -375,7 +402,7 @@ class EmailOutreachTests(unittest.TestCase):
         self.transport.messages["gm-in-2"] = stray_thread
         self.transport.search_results = ["gm-in-2"]
 
-        with urlopen(self.request("/api/emails/sync")) as response:
+        with self.opener.open(self.request("/api/emails/sync")) as response:
             result = json.load(response)
         self.assertEqual(result["newMessages"], 1)
         self.assertEqual(self.store.emails[1]["posting_id"], "2001")
@@ -393,7 +420,7 @@ class EmailOutreachTests(unittest.TestCase):
             [{"id": "gm-in-3", "threadId": "th-1"}], "9001",
         )
 
-        with urlopen(self.request("/api/emails/sync")) as response:
+        with self.opener.open(self.request("/api/emails/sync")) as response:
             result = json.load(response)
         self.assertEqual(result["newMessages"], 1)
         self.assertEqual(self.store.get_email_state("history_id"), "9001")
