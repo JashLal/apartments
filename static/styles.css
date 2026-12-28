@@ -387,7 +387,7 @@ h1 {
 
 .filter-grid {
   display: grid;
-  grid-template-columns: minmax(210px, 1.4fr) minmax(135px, 0.75fr) minmax(120px, 0.65fr) minmax(190px, 1fr);
+  grid-template-columns: minmax(200px, 1.3fr) minmax(130px, 0.7fr) minmax(115px, 0.6fr) minmax(115px, 0.6fr) minmax(180px, 1fr);
   gap: 14px;
 }
 
@@ -851,26 +851,35 @@ input[type="checkbox"] {
   white-space: nowrap;
 }
 
-.craigslist-link {
+.listing-link {
   display: inline-grid;
   width: 30px;
   height: 30px;
   place-items: center;
   border: 1px solid #dbe2dc;
   border-radius: 7px;
-  color: #66766c;
-  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+  transition: border-color 120ms ease, background 120ms ease;
 }
 
-.craigslist-link:hover {
+.listing-link:hover {
   border-color: #a9c3b3;
   background: var(--green-soft);
-  color: var(--green);
 }
 
-.craigslist-link svg {
+.source-favicon {
   width: 16px;
   height: 16px;
+  object-fit: contain;
+}
+
+.source-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.source-option .source-favicon {
+  flex: none;
 }
 
 .table-footer {
@@ -1436,7 +1445,7 @@ body.dialog-open {
 
 @media (min-width: 1200px) {
   .filter-grid {
-    grid-template-columns: minmax(210px, 1.4fr) minmax(135px, 0.7fr) minmax(115px, 0.6fr) minmax(180px, 1fr) minmax(220px, 1fr) minmax(220px, 1fr);
+    grid-template-columns: minmax(200px, 1.3fr) minmax(130px, 0.7fr) minmax(110px, 0.6fr) minmax(115px, 0.6fr) minmax(170px, 0.9fr) minmax(200px, 1fr) minmax(200px, 1fr);
   }
 }
 

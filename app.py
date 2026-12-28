@@ -22,6 +22,7 @@ from email_service import (
     EmailValidationError,
     UnknownListingError,
 )
+from zillow import ZillowService
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -60,6 +61,7 @@ FIELD_TO_COLUMN = {
     "Building amenities": "building_amenities",
     "Direct URL": "direct_url",
     "Contact email": "contact_email",
+    "Source": "source",
     "Possible repost": "possible_repost",
     "Scam warning signs": "scam_warning_signs",
     "Missing info": "missing_info",
@@ -68,8 +70,10 @@ FIELD_TO_COLUMN = {
 }
 LISTING_FIELDS = tuple(FIELD_TO_COLUMN)
 # Workflow status is owned by /api/status, not by the scraper or bulk imports;
-# contact email is optional in imports so existing scraper CSVs keep working.
-OPTIONAL_CSV_FIELDS = ("Contact email",)
+# contact email and source are optional in imports so existing scraper CSVs
+# keep working (an absent/empty Source cell defaults to craigslist).
+OPTIONAL_CSV_FIELDS = ("Contact email", "Source")
+ALLOWED_SOURCES = {"craigslist", "zillow"}
 CSV_FIELDS = tuple(
     field for field in LISTING_FIELDS if field not in {"Status", *OPTIONAL_CSV_FIELDS}
 )
@@ -117,6 +121,16 @@ CREATE TABLE IF NOT EXISTS email_sync_state (
 EMAIL_SEEN_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS email_seen (
   `gmail_message_id` VARCHAR(128) NOT NULL PRIMARY KEY,
+  `seen_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""
+
+# Zillow alert message ids that were already ingested. Kept separate from
+# email_seen on purpose: the outreach poller marks every unmatchable message
+# (including Zillow alerts) seen there, which must never suppress ingestion.
+ZILLOW_SEEN_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS zillow_seen (
+  `gmail_message_id` VARCHAR(128) NOT NULL PRIMARY KEY,
+  `posting_id` VARCHAR(128) NOT NULL DEFAULT '',
   `seen_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""
 
@@ -184,6 +198,15 @@ def parse_listings_csv(body):
             row.update(
                 {name: (source_row.get(name) or "").strip() for name in optional_present}
             )
+            if (
+                "Source" in row and row["Source"]
+                and row["Source"].lower() not in ALLOWED_SOURCES
+            ):
+                raise ValueError(
+                    "CSV row {} has an unknown Source (use craigslist or zillow): {}".format(
+                        line_number, row["Source"]
+                    )
+                )
             posting_id = row["Posting ID"].strip()
             if not posting_id:
                 raise ValueError("CSV row {} has an empty Posting ID.".format(line_number))
@@ -220,7 +243,7 @@ class ApartmentStore:
         self._select_sql = self._select_base_sql + " ORDER BY `posting_id`"
         self._upsert_sql = self._build_upsert_sql(CSV_FIELDS)
         self._upsert_with_contact_sql = self._build_upsert_sql(
-            CSV_FIELDS + ("Contact email",)
+            CSV_FIELDS + ("Contact email", "Source")
         )
 
     @classmethod
@@ -260,6 +283,9 @@ class ApartmentStore:
                 definition = "`posting_id` VARCHAR(128) NOT NULL PRIMARY KEY"
             elif column == "status":
                 definition = "`status` VARCHAR(64) NOT NULL DEFAULT 'pending'"
+            elif column == "source":
+                # Existing rows predate source tracking and are all Craigslist.
+                definition = "`source` VARCHAR(16) NOT NULL DEFAULT 'craigslist'"
             else:
                 definition = "`{}` TEXT NOT NULL".format(column)
             definitions.append(definition)
@@ -297,6 +323,11 @@ class ApartmentStore:
                     "`contact_email`="
                     "IF(VALUES(`contact_email`)='', `contact_email`, VALUES(`contact_email`))"
                 )
+            elif column == "source":
+                # An empty Source cell must not erase a previously stored value.
+                assignments.append(
+                    "`source`=IF(VALUES(`source`)='', `source`, VALUES(`source`))"
+                )
             else:
                 assignments.append("`{0}`=VALUES(`{0}`)".format(column))
         return (
@@ -314,6 +345,7 @@ class ApartmentStore:
                 self._migrate_emails_columns(cursor)
                 cursor.execute(EMAIL_STATE_SCHEMA_SQL)
                 cursor.execute(EMAIL_SEEN_SCHEMA_SQL)
+                cursor.execute(ZILLOW_SEEN_SCHEMA_SQL)
 
     @staticmethod
     def _migrate_missing_columns(cursor):
@@ -324,7 +356,14 @@ class ApartmentStore:
         )
         existing = {row["COLUMN_NAME"] for row in cursor.fetchall()}
         for field, column in FIELD_TO_COLUMN.items():
-            if column not in existing:
+            if column in existing:
+                continue
+            if column == "source":
+                cursor.execute(
+                    "ALTER TABLE listings ADD COLUMN `source` "
+                    "VARCHAR(16) NOT NULL DEFAULT 'craigslist'"
+                )
+            else:
                 cursor.execute(
                     "ALTER TABLE listings ADD COLUMN `{0}` TEXT NOT NULL".format(column)
                 )
@@ -517,14 +556,19 @@ class ApartmentStore:
                         )
                         existing_ids.update(row["posting_id"] for row in cursor.fetchall())
 
-                    # "Contact email" is optional in the CSV, but always
-                    # include it in the INSERT (as '' when absent) so the
-                    # NOT NULL column is never omitted.
-                    upsert_fields = CSV_FIELDS + ("Contact email",)
-                    values = [
-                        tuple(row.get(field, "") for field in upsert_fields)
-                        for row in rows
-                    ]
+                    # "Contact email" and "Source" are optional in the CSV,
+                    # but always include them in the INSERT (as '' when absent)
+                    # so the NOT NULL columns are never omitted. An empty
+                    # Source defaults to craigslist (the scraper CSV path).
+                    values = []
+                    for row in rows:
+                        source = str(row.get("Source") or "").strip().lower()
+                        if source not in ALLOWED_SOURCES:
+                            source = "craigslist"
+                        values.append(tuple(
+                            [row.get(field, "") for field in CSV_FIELDS]
+                            + [row.get("Contact email", ""), source]
+                        ))
                     upsert_sql = self._upsert_with_contact_sql
                     for value_chunk in chunks(values):
                         cursor.executemany(upsert_sql, value_chunk)
@@ -719,6 +763,37 @@ class ApartmentStore:
                     (days,),
                 )
 
+    # -- zillow ingestion ----------------------------------------------------
+
+    def zillow_seen_message_ids(self):
+        """Alert message ids already ingested (45-day window)."""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT `gmail_message_id` FROM zillow_seen "
+                    "WHERE `seen_at` >= UTC_TIMESTAMP(6) - INTERVAL 45 DAY"
+                )
+                return {row["gmail_message_id"] for row in cursor.fetchall()}
+
+    def mark_zillow_message_seen(self, gmail_message_id, posting_id=""):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO zillow_seen (`gmail_message_id`, `posting_id`) "
+                    "VALUES (%s, %s) "
+                    "ON DUPLICATE KEY UPDATE `seen_at`=CURRENT_TIMESTAMP(6)",
+                    (gmail_message_id, posting_id),
+                )
+
+    def prune_zillow_seen(self, days=45):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM zillow_seen "
+                    "WHERE `seen_at` < UTC_TIMESTAMP(6) - INTERVAL %s DAY",
+                    (days,),
+                )
+
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -779,6 +854,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.log_error("Could not read outreach status from MySQL: %s", error)
                 self._send_error_json(500, "Could not read outreach status: " + str(error))
             return
+        if path == "/api/zillow/sync":
+            self._send_json(200, self.server.zillow.status_payload())
+            return
         if path == "/api/emails":
             self._list_emails()
             return
@@ -800,6 +878,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/emails/sync":
             self._sync_emails()
+            return
+        if path == "/api/zillow/sync":
+            self._sync_zillow()
             return
         self._send_error_json(404, "API endpoint not found.")
 
@@ -906,6 +987,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.log_error("Could not save synced emails to MySQL: %s", error)
             self._send_error_json(500, "Could not save synced emails: " + str(error))
 
+    def _sync_zillow(self):
+        try:
+            self._send_json(200, self.server.zillow.sync())
+        except gmail.GmailConfigError as error:
+            self._send_error_json(503, str(error))
+        except gmail.GmailError as error:
+            self.log_error("Zillow sync failed: %s", error)
+            self._send_error_json(502, "Zillow sync failed: " + str(error))
+        except (OSError, pymysql.MySQLError) as error:
+            self.log_error("Could not save Zillow listings to MySQL: %s", error)
+            self._send_error_json(500, "Could not save Zillow listings: " + str(error))
+
     @staticmethod
     def _validate_changes(payload):
         if not isinstance(payload, dict) or not isinstance(payload.get("changes"), list):
@@ -980,9 +1073,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, store, emails=None):
+    def __init__(self, address, handler, store, emails=None, zillow=None):
         self.store = store
         self.emails = emails if emails is not None else EmailService(store)
+        self.zillow = zillow if zillow is not None else ZillowService(store)
         super().__init__(address, handler)
 
 
@@ -1006,6 +1100,26 @@ def _email_poll_loop(service, interval):
         time.sleep(interval)
 
 
+def _zillow_poll_loop(service, interval):
+    """Background Zillow rental-alert ingestion (docs/zillow.md)."""
+    while True:
+        try:
+            result = service.sync()
+            if result["inserted"]:
+                print(
+                    "Zillow sync: {} new listing{} imported".format(
+                        result["inserted"],
+                        "" if result["inserted"] == 1 else "s",
+                    ),
+                    flush=True,
+                )
+        except gmail.GmailError as error:
+            print("Zillow sync failed: " + str(error), flush=True)
+        except (OSError, pymysql.MySQLError) as error:
+            print("Zillow sync could not reach MySQL: " + str(error), flush=True)
+        time.sleep(interval)
+
+
 def main():
     port = int(os.environ.get("PORT", "8000"))
     host = os.environ.get("HOST", "0.0.0.0")
@@ -1022,8 +1136,10 @@ def main():
     else:
         print("Gmail outreach disabled: GMAIL_* environment variables not set.", flush=True)
     emails = EmailService(store, transport, poll_seconds or None)
+    zillow_poll_seconds = int(os.environ.get("GMAIL_ZILLOW_POLL_SECONDS", "600"))
+    zillow = ZillowService(store, transport, zillow_poll_seconds or None)
 
-    server = DashboardServer((host, port), DashboardHandler, store, emails)
+    server = DashboardServer((host, port), DashboardHandler, store, emails, zillow)
     print("Apartment dashboard: http://{}:{}".format(host, port), flush=True)
     print(
         "MySQL: {}:{}/{}".format(
@@ -1041,6 +1157,17 @@ def main():
         print(
             "Email polling: every {} seconds; POST /api/emails/sync to sync now.".format(
                 poll_seconds
+            ),
+            flush=True,
+        )
+    if transport and zillow_poll_seconds > 0:
+        threading.Thread(
+            target=_zillow_poll_loop, args=(zillow, zillow_poll_seconds),
+            daemon=True, name="zillow-poller",
+        ).start()
+        print(
+            "Zillow ingestion: every {} seconds; POST /api/zillow/sync to sync now.".format(
+                zillow_poll_seconds
             ),
             flush=True,
         )

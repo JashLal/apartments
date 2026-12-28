@@ -1,0 +1,72 @@
+---
+name: update-zillow-listings
+description: Import Zillow rental-alert emails (rental-instant-updates@mail.zillow.com) into the MySQL dashboard as source=zillow listings. Use when the user asks to refresh, update, sync, or re-run Zillow listings.
+---
+
+# Update Zillow listings
+
+Import Zillow rental alerts by triggering the dashboard's Zillow sync
+endpoint, which searches Gmail for unprocessed
+`rental-instant-updates@mail.zillow.com` messages, parses each one (price,
+beds, baths, pet policy, address, listing URL), and upserts the listings
+into MySQL with `source=zillow`. Paths below are relative to the repository
+root (`/home/jash/Development/apartments`). See `docs/zillow.md` for the
+email template and parsing rules.
+
+## 1. Make sure the dashboard is running
+
+```bash
+curl --fail --silent http://127.0.0.1:8000/api/health
+```
+
+If that fails, start the stack:
+
+```bash
+docker-compose up -d --build    # use `docker compose` if the plugin form is required
+```
+
+Poll the health URL until it passes (the dashboard waits for MySQL's health
+check). If the dashboard runs on a custom `PORT`, use that port below.
+
+## 2. Trigger a Zillow sync
+
+```bash
+curl --fail --silent -X POST http://127.0.0.1:8000/api/zillow/sync
+```
+
+On success you get JSON like:
+
+```json
+{"ok": true, "candidates": 4, "processed": 4, "imported": 4,
+ "inserted": 4, "updated": 0, "unparsed": 0, "deferred": 0}
+```
+
+- `candidates` — unprocessed Zillow alert emails found (last 30 days).
+- `inserted`/`updated` — new vs. existing Zillow listings upserted
+  (posting ids are `zillow-<property id>`, e.g. `zillow-5Xj398`).
+- `unparsed` — alerts that did not match the known email template; these are
+  skipped and marked seen. If this number grows, Zillow changed the template
+  and `zillow.py`'s parser needs updating (compare with `docs/zillow.md`).
+- `deferred` — alerts left for the next pass (each pass fetches at most 50
+  messages to respect Gmail quota). If `deferred > 0`, run the sync again
+  (or check the background poller will pick them up; it runs every
+  `GMAIL_ZILLOW_POLL_SECONDS`, default 600).
+
+The sync is idempotent: re-running it processes only alerts not yet seen.
+
+## 3. Verify
+
+- `GET /api/zillow/sync` returns the last sync status.
+- `GET /api/listings` (or the dashboard page) should contain the new rows
+  with `"Source": "zillow"`, and the table's link column shows the Zillow
+  favicon. The source filter can narrow the view to Zillow listings.
+
+## Notes
+
+- Requires the `GMAIL_*` environment variables (same OAuth credentials as
+  Gmail outreach). Without them `POST /api/zillow/sync` returns 503.
+- Zillow listings keep whatever workflow `Status` a re-ingestion finds
+  (pending by default); re-alerts for the same property only update
+  listing facts, never decisions or notes.
+- The Craigslist cron path is unaffected and continues to tag its listings
+  `source=craigslist`.

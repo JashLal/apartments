@@ -10,6 +10,11 @@
     unavailable: "Unavailable",
     uninterested: "Uninterested",
   };
+  const SOURCES = { craigslist: "Craigslist", zillow: "Zillow" };
+  const SOURCE_ICONS = {
+    craigslist: "/favicons/craigslist.ico",
+    zillow: "/favicons/zillow.png",
+  };
   const MISSING_VALUES = new Set(["", "not listed", "n/a", "na", "unknown", "tbd", "-", "—"]);
   const MONTHS = {
     jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3,
@@ -23,7 +28,7 @@
     "Availability date", "Date added", "Date posted", "Date updated", "Date Scraped",
     "Bedrooms", "Bathrooms",
     "Sq ft", "Lease terms", "Laundry (in-unit / on-site / none)", "Pet policy",
-    "Building amenities", "Contact email", "Posting ID", "New this run (Y/N)", "Possible repost",
+    "Building amenities", "Contact email", "Source", "Posting ID", "New this run (Y/N)", "Possible repost",
     "Scam warning signs", "Missing info", "Notes",
   ];
   const DETAIL_LABELS = {
@@ -80,6 +85,8 @@
     search: document.getElementById("search-filter"),
     statusFilter: document.getElementById("status-filter"),
     statusFilterSummary: document.getElementById("status-filter-summary"),
+    sourceFilter: document.getElementById("source-filter"),
+    sourceFilterSummary: document.getElementById("source-filter-summary"),
     tierFilter: document.getElementById("tier-filter"),
     neighborhoodFilter: document.getElementById("neighborhood-filter"),
     baseMin: document.getElementById("base-min-filter"),
@@ -107,6 +114,7 @@
     dialogStatus: document.getElementById("dialog-status"),
     dialogDetails: document.getElementById("dialog-details"),
     dialogLink: document.getElementById("dialog-link"),
+    dialogLinkLabel: document.getElementById("dialog-link-label"),
     dialogSubmit: document.getElementById("dialog-submit"),
     quickSendDialog: document.getElementById("quick-send-dialog"),
     quickSendClose: document.getElementById("quick-send-close"),
@@ -149,6 +157,15 @@
 
   function statusClass(status) {
     return `status-${normalizeStatus(status).replace(/[^a-z0-9]+/g, "-")}`;
+  }
+
+  function normalizeSource(value) {
+    const normalized = text(value).trim().toLowerCase();
+    return SOURCES[normalized] ? normalized : "craigslist";
+  }
+
+  function sourceLabel(source) {
+    return SOURCES[source] || text(source) || "Craigslist";
   }
 
   function styleStatus(element, status, baseClass) {
@@ -303,6 +320,7 @@
       dateUpdated: parseTimestamp(raw["Date updated"]),
       dateScraped: parseTimestamp(raw["Date Scraped"]),
       availability: null,
+      source: normalizeSource(raw.Source),
       savedStatus,
       draftStatus: savedStatus,
     };
@@ -394,10 +412,37 @@
         : `${chosen.length} statuses`;
   }
 
+  function selectedSources() {
+    const selected = [...elements.sourceFilter.querySelectorAll('input[name="source-filter"]:checked')]
+      .map((input) => input.value);
+    if (!selected.length || selected.includes("all")) return new Set();
+    return new Set(selected);
+  }
+
+  function updateSourceFilter(changedInput = null) {
+    const inputs = [...elements.sourceFilter.querySelectorAll('input[name="source-filter"]')];
+    const all = inputs.find((input) => input.value === "all");
+    if (changedInput) {
+      if (changedInput.value === "all" && changedInput.checked) {
+        inputs.forEach((input) => { if (input !== all) input.checked = false; });
+      } else if (changedInput.value !== "all" && changedInput.checked) {
+        all.checked = false;
+      }
+    }
+    const chosen = inputs.filter((input) => input.value !== "all" && input.checked);
+    if (!chosen.length) all.checked = true;
+    elements.sourceFilterSummary.textContent = all.checked
+      ? "All sources"
+      : chosen.length === 1
+        ? sourceLabel(chosen[0].value)
+        : `${chosen.length} sources`;
+  }
+
   function currentFilters() {
     return {
       query: elements.search.value.trim().toLowerCase(),
       statuses: selectedStatuses(),
+      sources: selectedSources(),
       tier: elements.tierFilter.value,
       neighborhood: elements.neighborhoodFilter.value,
       baseMin: inputNumber(elements.baseMin),
@@ -423,6 +468,7 @@
         if (!haystack.includes(filters.query)) return false;
       }
       if (filters.statuses.size && !filters.statuses.has(listing.savedStatus)) return false;
+      if (filters.sources.size && !filters.sources.has(listing.source)) return false;
       if (filters.tier !== "all" && display(listing.raw.Tier) !== filters.tier) return false;
       if (
         filters.neighborhood !== "all"
@@ -536,10 +582,15 @@
       ? "—" : `${numberFormatter.format(listing.sqft)} ft²`;
 
     const link = fragment.querySelector('[data-cell="link"]');
+    const favicon = fragment.querySelector('[data-cell="source-favicon"]');
     const url = safeExternalUrl(listing.raw["Direct URL"]);
+    const linkLabel = `Open on ${sourceLabel(listing.source)}`;
+    favicon.src = SOURCE_ICONS[listing.source] || SOURCE_ICONS.craigslist;
+    fragment.querySelector('[data-cell="link-label"]').textContent = linkLabel;
     if (url) {
       link.href = url;
-      link.setAttribute("aria-label", `Open ${listing.title} on Craigslist`);
+      link.title = linkLabel;
+      link.setAttribute("aria-label", `${linkLabel}: ${listing.title}`);
     } else {
       link.hidden = true;
     }
@@ -661,6 +712,7 @@
   function resetFilters() {
     elements.filterForm.reset();
     updateStatusFilter();
+    updateSourceFilter();
     renderListings();
   }
 
@@ -1035,6 +1087,9 @@
       term.textContent = DETAIL_LABELS[key] || key;
       const description = document.createElement("dd");
       let shown = text(listing.raw[key]) || "—";
+      if (key === "Source") {
+        shown = sourceLabel(normalizeSource(listing.raw[key]));
+      }
       if (TIMESTAMP_FIELDS.has(key)) {
         const formatted = formatTimestamp(listing.raw[key]);
         if (formatted !== null) shown = formatted;
@@ -1048,8 +1103,10 @@
     const url = safeExternalUrl(listing.raw["Direct URL"]);
     elements.dialogLink.hidden = !url;
     if (url) {
+      const linkLabel = `Open on ${sourceLabel(listing.source)}`;
       elements.dialogLink.href = url;
-      elements.dialogLink.setAttribute("aria-label", `Open ${listing.title} on Craigslist`);
+      elements.dialogLinkLabel.textContent = linkLabel;
+      elements.dialogLink.setAttribute("aria-label", `${linkLabel}: ${listing.title}`);
     } else {
       elements.dialogLink.removeAttribute("href");
     }
@@ -1058,6 +1115,7 @@
   elements.filterForm.addEventListener("submit", (event) => event.preventDefault());
   elements.filterForm.addEventListener("input", (event) => {
     if (event.target.name === "status-filter") updateStatusFilter(event.target);
+    if (event.target.name === "source-filter") updateSourceFilter(event.target);
     renderListings();
   });
   elements.filterForm.addEventListener("change", renderListings);
@@ -1153,6 +1211,7 @@
 
   document.addEventListener("click", (event) => {
     if (!elements.statusFilter.contains(event.target)) elements.statusFilter.open = false;
+    if (!elements.sourceFilter.contains(event.target)) elements.sourceFilter.open = false;
   });
 
   window.addEventListener("beforeunload", (event) => {
@@ -1164,6 +1223,7 @@
   state.timezone = loadTimezone();
   elements.timezone.value = state.timezone;
   updateStatusFilter();
+  updateSourceFilter();
   renderSelection();
   loadEmailConfig();
   loadListings();

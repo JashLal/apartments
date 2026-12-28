@@ -49,14 +49,15 @@ Re-run the same command after the scraper produces a new CSV to insert new listi
 ## Features
 
 - Sort by date added, availability date, or square footage, in either direction.
-- Filter by one or more workflow statuses, tier, neighborhood, base rent, and total monthly rent. A text search is also included.
+- Filter by one or more workflow statuses, source (Craigslist or Zillow), tier, neighborhood, base rent, and total monthly rent. A text search is also included.
 - See color-coded status pills: pending (grey), interested (green), in progress (yellow), and unavailable or uninterested (red).
 - Choose Interested or Uninterested while a listing is pending, interested, or uninterested. In-progress and unavailable listings lock the dropdown.
 - See a compact listing table; select a row or its title to see every imported field, including address and pricing.
-- Open the original Craigslist listing in a new tab.
+- Open the original Craigslist or Zillow listing in a new tab via the source favicon in each row.
 - Draft decisions for multiple listings, then click **Submit decisions** to save them in one MySQL transaction.
 - Refresh from MySQL after running a bulk import. Unsaved drafts are protected by a confirmation prompt.
 - **Gmail outreach** (optional, `docs/email-gmail.md`): quick-send landlord emails from a confirmation dialog on each listing row (recipient, Cc, and body are pre-filled and editable), and matched replies appear in the outreach thread modal automatically. Sending outreach moves the listing to `in progress`. Outbound and matched inbound mail are labeled `Apartments` in Gmail.
+- **Zillow ingestion** (optional, `docs/zillow.md`): rental-alert emails from `rental-instant-updates@mail.zillow.com` are parsed into listings (price, beds, baths, pets, address, link) with `source=zillow` — either on a background poll (`GMAIL_ZILLOW_POLL_SECONDS`) or via `POST /api/zillow/sync`.
 
 Availability dates are displayed exactly as imported. For sorting, common formats such as `now`, `12/21/26`, `12/23`, `dec 29`, and `January 9, 2027` are normalized. Missing or unrecognized dates always appear at the end.
 

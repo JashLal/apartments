@@ -85,6 +85,18 @@
               </fieldset>
             </details>
           </div>
+          <div class="field status-filter-field source-filter-field">
+            <span id="source-filter-label">Source</span>
+            <details class="status-filter source-filter" id="source-filter">
+              <summary id="source-filter-summary">All sources</summary>
+              <fieldset aria-labelledby="source-filter-label">
+                <legend class="sr-only">Filter by one or more sources</legend>
+                <label><input type="checkbox" name="source-filter" value="all" checked><span>All sources</span></label>
+                <label><input type="checkbox" name="source-filter" value="craigslist"><span class="source-option"><img class="source-favicon" src="/favicons/craigslist.ico" alt="">Craigslist</span></label>
+                <label><input type="checkbox" name="source-filter" value="zillow"><span class="source-option"><img class="source-favicon" src="/favicons/zillow.png" alt="">Zillow</span></label>
+              </fieldset>
+            </details>
+          </div>
           <label class="field">
             <span>Tier</span>
             <select id="tier-filter"><option value="all">All tiers</option></select>
@@ -167,7 +179,7 @@
               <th class="rent-column" scope="col">Monthly rent</th>
               <th scope="col">Lease terms</th>
               <th class="sqft-column" scope="col">Sq. ft.</th>
-              <th class="link-column" scope="col"><span class="sr-only">Craigslist link</span></th>
+              <th class="link-column" scope="col"><span class="sr-only">Listing link</span></th>
               <th class="outreach-column" scope="col">Outreach</th>
               <th class="send-column" scope="col">Quick send</th>
             </tr>
@@ -222,7 +234,7 @@
 
       <div class="dialog-actions">
         <a class="button button-secondary" id="dialog-link" target="_blank" rel="noopener noreferrer">
-          Open on Craigslist
+          <span id="dialog-link-label">Open listing</span>
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M14 5h5v5m0-5-9 9M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </a>
         <button class="button button-primary" id="dialog-submit" type="button" disabled>Submit decisions</button>
@@ -250,9 +262,9 @@
       <td class="lease-cell" data-cell="lease"></td>
       <td class="sqft-column" data-cell="sqft"></td>
       <td class="link-column">
-        <a class="craigslist-link" data-cell="link" target="_blank" rel="noopener noreferrer" title="Open on Craigslist">
-          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M14 5h5v5m0-5-9 9M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span class="sr-only">Open on Craigslist</span>
+        <a class="listing-link" data-cell="link" target="_blank" rel="noopener noreferrer">
+          <img class="source-favicon" data-cell="source-favicon" src="" alt="" width="16" height="16">
+          <span class="sr-only" data-cell="link-label">Open listing</span>
         </a>
       </td>
       <td class="outreach-column" data-cell="outreach"></td>
@@ -280,8 +292,8 @@
         <p class="quick-send-note">Confirm the outreach email before it goes out. Edit any field, or clear the Cc line to send without a copy.</p>
         <div class="email-compose-fields quick-send-fields">
           <label class="field">
-            <span>To (Craigslist reply address)</span>
-            <input id="quick-send-to" type="email" placeholder="Reply address from the Craigslist post" autocomplete="off" spellcheck="false">
+            <span>To (reply address)</span>
+            <input id="quick-send-to" type="email" placeholder="Reply address from the listing" autocomplete="off" spellcheck="false">
           </label>
           <label class="field">
             <span>Cc</span>

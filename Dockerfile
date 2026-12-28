@@ -13,7 +13,7 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY app.py email_service.py gmail.py /app/
+COPY app.py email_service.py gmail.py zillow.py /app/
 COPY static /app/static
 
 RUN addgroup --system dashboard \

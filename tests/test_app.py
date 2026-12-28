@@ -17,6 +17,8 @@ from app import (
     UnknownListingsError,
     parse_listings_csv,
 )
+from zillow import ZillowService
+from tests.test_zillow import REAL_BODY, FakeTransport, fake_message
 
 
 def listing(posting_id="1001", **values):
@@ -47,6 +49,7 @@ class InMemoryStore:
         self.emails = []
         self.email_state = {}
         self.seen = []
+        self.zillow_seen = {}
 
     def health(self):
         pass
@@ -86,6 +89,8 @@ class InMemoryStore:
             stored = dict(self.rows.get(posting_id, {}))
             stored.update(row)
             stored.setdefault("Status", "pending")
+            if not str(stored.get("Source") or "").strip():
+                stored["Source"] = "craigslist"
             self.rows[posting_id] = stored
         return {"imported": len(rows), "inserted": len(rows) - existing, "updated": existing}
 
@@ -175,6 +180,15 @@ class InMemoryStore:
     def prune_seen_messages(self, days=14):
         pass
 
+    def zillow_seen_message_ids(self):
+        return set(self.zillow_seen)
+
+    def mark_zillow_message_seen(self, gmail_message_id, posting_id=""):
+        self.zillow_seen[gmail_message_id] = posting_id
+
+    def prune_zillow_seen(self, days=45):
+        pass
+
 
 class CsvValidationTests(unittest.TestCase):
     def test_parse_preserves_all_fields_and_multiline_values(self):
@@ -209,6 +223,23 @@ class CsvValidationTests(unittest.TestCase):
         # Files without the column keep working and don't carry the key.
         rows = parse_listings_csv(csv_bytes([listing("1001")]))
         self.assertNotIn("Contact email", rows[0])
+
+    def test_parse_accepts_optional_source_column(self):
+        rows = parse_listings_csv(csv_bytes(
+            [listing("1001", Source="zillow"), listing("1002", Source="")],
+            extra_fields=("Source",),
+        ))
+        self.assertEqual(rows[0]["Source"], "zillow")
+        self.assertEqual(rows[1]["Source"], "")
+        # Files without the column keep working and don't carry the key.
+        rows = parse_listings_csv(csv_bytes([listing("1001")]))
+        self.assertNotIn("Source", rows[0])
+
+    def test_parse_rejects_unknown_source_values(self):
+        with self.assertRaisesRegex(ValueError, "unknown Source"):
+            parse_listings_csv(csv_bytes(
+                [listing("1001", Source="trulia")], extra_fields=("Source",)
+            ))
 
     def test_parse_rejects_duplicate_ids_and_missing_columns(self):
         with self.assertRaisesRegex(ValueError, "Duplicate Posting ID"):
@@ -341,6 +372,7 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(imported["updated"], 0)
         self.assertEqual(imported["count"], 3)
         self.assertEqual(self.store.rows["3001"]["Status"], "pending")
+        self.assertEqual(self.store.rows["3001"]["Source"], "craigslist")
 
         self.store.rows["3001"]["Status"] = "interested"
         request = self.request(
@@ -382,6 +414,83 @@ class DashboardApiTests(unittest.TestCase):
         with urlopen(self.base_url + "/api/health") as response:
             payload = json.load(response)
         self.assertEqual(payload, {"status": "ok"})
+
+
+class ZillowSyncApiTests(unittest.TestCase):
+    def setUp(self):
+        self.store = InMemoryStore([])
+        self.transport = FakeTransport({
+            "msg-1": fake_message(REAL_BODY),
+            "msg-2": fake_message(
+                REAL_BODY.replace("5Xj398", "8Xy123")
+                .replace("950 Franklin St APT 59", "255 King St #T2-305")
+                .replace("$4,300/mo", "$4,485/mo")
+                .replace("$4,300 per month", "$4,485 per month")
+            ),
+        })
+        self.server = DashboardServer(
+            ("127.0.0.1", 0), DashboardHandler, self.store,
+            zillow=ZillowService(self.store, self.transport, 600),
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base_url = "http://127.0.0.1:{}".format(self.server.server_address[1])
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def test_post_sync_ingests_zillow_listings(self):
+        with urlopen(Request(
+            self.base_url + "/api/zillow/sync", data=b"", method="POST"
+        )) as response:
+            payload = json.load(response)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["inserted"], 2)
+        row = self.store.rows["zillow-5Xj398"]
+        self.assertEqual(row["Source"], "zillow")
+        self.assertEqual(row["Address"], "950 Franklin St APT 59")
+        self.assertEqual(row["Base rent"], "4300")
+        self.assertEqual(row["Pet policy"], "Pets")
+        self.assertEqual(
+            row["Direct URL"],
+            "https://www.zillow.com/apartments/san-francisco-ca/950-franklin-street/5Xj398/",
+        )
+
+        # Repeated syncs are idempotent (alerts already marked seen).
+        with urlopen(Request(
+            self.base_url + "/api/zillow/sync", data=b"", method="POST"
+        )) as response:
+            payload = json.load(response)
+        self.assertEqual(payload["candidates"], 0)
+        self.assertEqual(payload["inserted"], 0)
+
+    def test_get_sync_reports_status(self):
+        with urlopen(self.base_url + "/api/zillow/sync") as response:
+            payload = json.load(response)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["gmailConfigured"])
+        self.assertEqual(payload["pollSeconds"], 600)
+
+    def test_sync_without_gmail_returns_service_unavailable(self):
+        server = DashboardServer(
+            ("127.0.0.1", 0), DashboardHandler, self.store,
+            zillow=ZillowService(self.store, None),
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = "http://127.0.0.1:{}".format(server.server_address[1])
+        try:
+            with self.assertRaises(HTTPError) as context:
+                urlopen(Request(
+                    base_url + "/api/zillow/sync", data=b"", method="POST"
+                ))
+            self.assertEqual(context.exception.code, 503)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

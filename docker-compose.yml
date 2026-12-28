@@ -36,6 +36,8 @@ services:
       GMAIL_POLL_SECONDS: ${GMAIL_POLL_SECONDS:-60}
       # Optional: override the inbound fallback search query.
       GMAIL_SYNC_QUERY: ${GMAIL_SYNC_QUERY:-}
+      # Zillow rental-alert ingestion (docs/zillow.md); 0 disables polling.
+      GMAIL_ZILLOW_POLL_SECONDS: ${GMAIL_ZILLOW_POLL_SECONDS:-600}
     ports:
       - "127.0.0.1:${PORT:-8000}:8000"
     depends_on:
