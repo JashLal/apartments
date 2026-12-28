@@ -517,18 +517,15 @@ class ApartmentStore:
                         )
                         existing_ids.update(row["posting_id"] for row in cursor.fetchall())
 
-                    upsert_fields = list(CSV_FIELDS)
-                    if rows and "Contact email" in rows[0]:
-                        upsert_fields.append("Contact email")
+                    # "Contact email" is optional in the CSV, but always
+                    # include it in the INSERT (as '' when absent) so the
+                    # NOT NULL column is never omitted.
+                    upsert_fields = CSV_FIELDS + ("Contact email",)
                     values = [
-                        tuple(row[field] for field in upsert_fields)
+                        tuple(row.get(field, "") for field in upsert_fields)
                         for row in rows
                     ]
-                    upsert_sql = (
-                        self._upsert_with_contact_sql
-                        if "Contact email" in upsert_fields
-                        else self._upsert_sql
-                    )
+                    upsert_sql = self._upsert_with_contact_sql
                     for value_chunk in chunks(values):
                         cursor.executemany(upsert_sql, value_chunk)
                 connection.commit()
