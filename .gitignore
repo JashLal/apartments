@@ -4,3 +4,4 @@ __pycache__/
 .apartments.csv.*.tmp
 logs/*.log
 resources/cl_cache/
+resources/apartments.csv
