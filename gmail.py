@@ -91,17 +91,30 @@ def _clean_recipient(value):
     return address
 
 
+def clean_cc(value):
+    """Validate an optional comma-separated Cc list; '' means no Cc header."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    addresses = [item.strip() for item in raw.split(",") if item.strip()]
+    if not addresses:
+        return ""
+    return ", ".join(_clean_recipient(address) for address in addresses)
+
+
 def extract_header_ids(value):
     """Pull the <message-id> tokens out of an In-Reply-To/References header."""
     return {token.lower() for token in re.findall(r"<([^<>]+)>", str(value or ""))}
 
 
-def build_mime_message(from_address, to, subject, body,
+def build_mime_message(from_address, to, subject, body, cc=None,
                        thread_id=None, in_reply_to=None, references=None):
     """Compose the MIME message Gmail's messages.send expects."""
     message = email.message.EmailMessage()
     message["From"] = from_address
     message["To"] = to
+    if cc:
+        message["Cc"] = cc
     message["Subject"] = str(subject or "").strip() or "(no subject)"
     if in_reply_to:
         message["In-Reply-To"] = in_reply_to
@@ -307,11 +320,11 @@ class GmailTransport:
         self._label_cache[name] = created["id"]
         return created["id"]
 
-    def send_message(self, to, subject, body,
+    def send_message(self, to, subject, body, cc=None,
                      thread_id=None, in_reply_to=None, references=None):
         """Send a message; returns {id, threadId, labelIds} from the API."""
         message = build_mime_message(
-            self.from_address, to, subject, body,
+            self.from_address, to, subject, body, cc=cc,
             thread_id=thread_id, in_reply_to=in_reply_to, references=references,
         )
         raw = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")

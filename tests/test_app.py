@@ -109,6 +109,16 @@ class InMemoryStore:
     def list_emails(self, posting_id):
         return [dict(row) for row in self.emails if row["posting_id"] == posting_id]
 
+    def outreach_posting_ids(self):
+        return sorted({
+            row["posting_id"] for row in self.emails if row["direction"] == "outbound"
+        })
+
+    def mark_outreach_sent(self, posting_id):
+        row = self.rows.get(posting_id)
+        if row and row.get("Status") in {"pending", "interested", "uninterested"}:
+            row["Status"] = "in progress"
+
     def get_email(self, email_id):
         for row in self.emails:
             if row["id"] == email_id:
@@ -180,6 +190,7 @@ class CsvValidationTests(unittest.TestCase):
     def test_legacy_interested_and_status_columns_are_ignored(self):
         self.assertEqual(len(CSV_FIELDS), 28)
         self.assertNotIn("Status", CSV_FIELDS)
+        self.assertNotIn("Contact email", CSV_FIELDS)
         body = csv_bytes(
             [listing("1001", Interested="Y", Status="unavailable")],
             extra_fields=("Interested", "Status"),
@@ -187,6 +198,17 @@ class CsvValidationTests(unittest.TestCase):
         rows = parse_listings_csv(body)
         self.assertNotIn("Interested", rows[0])
         self.assertNotIn("Status", rows[0])
+
+    def test_parse_accepts_optional_contact_email_column(self):
+        body = csv_bytes(
+            [listing("1001", **{"Contact email": "relay@craigslist.org"})],
+            extra_fields=("Contact email",),
+        )
+        rows = parse_listings_csv(body)
+        self.assertEqual(rows[0]["Contact email"], "relay@craigslist.org")
+        # Files without the column keep working and don't carry the key.
+        rows = parse_listings_csv(csv_bytes([listing("1001")]))
+        self.assertNotIn("Contact email", rows[0])
 
     def test_parse_rejects_duplicate_ids_and_missing_columns(self):
         with self.assertRaisesRegex(ValueError, "Duplicate Posting ID"):

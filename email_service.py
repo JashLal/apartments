@@ -85,6 +85,7 @@ def email_api_row(row):
         "direction": row["direction"],
         "from": row["from_address"],
         "to": row["to_address"],
+        "cc": row.get("cc_address", ""),
         "subject": row["subject"],
         "body": row["body"],
         "date": _iso(row["internal_date"]) or _iso(row["created_at"]),
@@ -136,6 +137,13 @@ class EmailService:
             "emails": [email_api_row(row) for row in self.store.list_emails(posting_id)],
         }
 
+    def outreach_status(self):
+        """Posting ids that already have at least one outbound outreach email."""
+        return {
+            "ok": True,
+            "postingIds": self.store.outreach_posting_ids(),
+        }
+
     # -- sending ----------------------------------------------------------
 
     def send(self, payload):
@@ -151,6 +159,10 @@ class EmailService:
         if not posting_id or len(posting_id) > 128:
             raise EmailValidationError("A non-empty postingId is required.")
         recipient = gmail._clean_recipient(payload.get("to"))
+        try:
+            cc = gmail.clean_cc(payload.get("cc"))
+        except ValueError as error:
+            raise EmailValidationError("Invalid Cc address: " + str(error)) from error
 
         reply_to_id = payload.get("replyToEmailId")
         reply_email = None
@@ -190,6 +202,7 @@ class EmailService:
             recipient,
             subject,
             body,
+            cc=cc or None,
             thread_id=(reply_email or {}).get("gmail_thread_id") or None,
             in_reply_to=(reply_email or {}).get("message_id_header") or None,
             references=(reply_email or {}).get("message_id_header") or None,
@@ -207,6 +220,7 @@ class EmailService:
             "direction": "outbound",
             "from_address": self.transport.from_address,
             "to_address": recipient,
+            "cc_address": cc,
             "subject": subject[:998],
             "body": body,
             "gmail_message_id": sent["id"],
@@ -223,6 +237,8 @@ class EmailService:
         except gmail.GmailError:
             # Sending succeeded; labeling is cosmetic. Keep the row.
             pass
+        # First outreach moves a pending/decided listing into "in progress".
+        self.store.mark_outreach_sent(posting_id)
         return email_api_row(row)
 
     # -- inbound polling ---------------------------------------------------

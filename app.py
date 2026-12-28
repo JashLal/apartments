@@ -59,6 +59,7 @@ FIELD_TO_COLUMN = {
     "Pet policy": "pet_policy",
     "Building amenities": "building_amenities",
     "Direct URL": "direct_url",
+    "Contact email": "contact_email",
     "Possible repost": "possible_repost",
     "Scam warning signs": "scam_warning_signs",
     "Missing info": "missing_info",
@@ -66,8 +67,12 @@ FIELD_TO_COLUMN = {
     "Notes": "notes",
 }
 LISTING_FIELDS = tuple(FIELD_TO_COLUMN)
-# Workflow status is owned by /api/status, not by the scraper or bulk imports.
-CSV_FIELDS = tuple(field for field in LISTING_FIELDS if field != "Status")
+# Workflow status is owned by /api/status, not by the scraper or bulk imports;
+# contact email is optional in imports so existing scraper CSVs keep working.
+OPTIONAL_CSV_FIELDS = ("Contact email",)
+CSV_FIELDS = tuple(
+    field for field in LISTING_FIELDS if field not in {"Status", *OPTIONAL_CSV_FIELDS}
+)
 
 # Gmail outreach threads (docs/email-gmail.md). Outbound rows store the
 # identifiers Gmail assigns (message id, threadId, Message-ID header) so
@@ -80,6 +85,7 @@ CREATE TABLE IF NOT EXISTS emails (
   `direction` VARCHAR(16) NOT NULL,
   `from_address` VARCHAR(320) NOT NULL DEFAULT '',
   `to_address` VARCHAR(320) NOT NULL DEFAULT '',
+  `cc_address` VARCHAR(1000) NOT NULL DEFAULT '',
   `subject` VARCHAR(998) NOT NULL DEFAULT '',
   `body` MEDIUMTEXT NOT NULL,
   `gmail_message_id` VARCHAR(128) NOT NULL DEFAULT '',
@@ -162,10 +168,12 @@ def parse_listings_csv(body):
         missing = [name for name in CSV_FIELDS if name not in fieldnames]
         if missing:
             raise ValueError("Missing CSV column(s): " + ", ".join(missing))
-        allowed_fields = set(CSV_FIELDS) | {"Interested", "Status"}
+        allowed_fields = set(CSV_FIELDS) | {"Interested", "Status", *OPTIONAL_CSV_FIELDS}
         unknown = [name for name in fieldnames if name not in allowed_fields]
         if unknown:
             raise ValueError("Unknown CSV column(s): " + ", ".join(unknown))
+
+        optional_present = [name for name in OPTIONAL_CSV_FIELDS if name in fieldnames]
 
         rows = []
         seen_ids = set()
@@ -173,6 +181,9 @@ def parse_listings_csv(body):
             if None in source_row:
                 raise ValueError("CSV row {} has too many values.".format(line_number))
             row = {name: source_row.get(name) or "" for name in CSV_FIELDS}
+            row.update(
+                {name: (source_row.get(name) or "").strip() for name in optional_present}
+            )
             posting_id = row["Posting ID"].strip()
             if not posting_id:
                 raise ValueError("CSV row {} has an empty Posting ID.".format(line_number))
@@ -207,7 +218,10 @@ class ApartmentStore:
         self._schema_sql = self._build_schema_sql()
         self._select_base_sql = self._build_select_sql()
         self._select_sql = self._select_base_sql + " ORDER BY `posting_id`"
-        self._upsert_sql = self._build_upsert_sql()
+        self._upsert_sql = self._build_upsert_sql(CSV_FIELDS)
+        self._upsert_with_contact_sql = self._build_upsert_sql(
+            CSV_FIELDS + ("Contact email",)
+        )
 
     @classmethod
     def from_environment(cls):
@@ -268,18 +282,26 @@ class ApartmentStore:
         return "SELECT " + ", ".join(columns) + ", `updated_at` FROM listings"
 
     @staticmethod
-    def _build_upsert_sql():
+    def _build_upsert_sql(fields):
         # Omit status so new rows default to pending and upserts preserve decisions.
-        columns = [FIELD_TO_COLUMN[field] for field in CSV_FIELDS]
+        columns = [FIELD_TO_COLUMN[field] for field in fields]
         quoted_columns = ", ".join("`{}`".format(column) for column in columns)
         placeholders = ", ".join(["%s"] * len(columns))
-        assignments = ", ".join(
-            "`{0}`=VALUES(`{0}`)".format(column)
-            for column in columns if column != "posting_id"
-        )
+        assignments = []
+        for column in columns:
+            if column == "posting_id":
+                continue
+            if column == "contact_email":
+                # An empty CSV cell must not erase a previously stored address.
+                assignments.append(
+                    "`contact_email`="
+                    "IF(VALUES(`contact_email`)='', `contact_email`, VALUES(`contact_email`))"
+                )
+            else:
+                assignments.append("`{0}`=VALUES(`{0}`)".format(column))
         return (
             "INSERT INTO listings (" + quoted_columns + ") VALUES (" + placeholders + ") "
-            "ON DUPLICATE KEY UPDATE " + assignments + ", `updated_at`=UTC_TIMESTAMP(6)"
+            "ON DUPLICATE KEY UPDATE " + ", ".join(assignments) + ", `updated_at`=UTC_TIMESTAMP(6)"
         )
 
     def initialize(self):
@@ -289,6 +311,7 @@ class ApartmentStore:
                 self._migrate_status_column(cursor)
                 self._migrate_missing_columns(cursor)
                 cursor.execute(EMAILS_SCHEMA_SQL)
+                self._migrate_emails_columns(cursor)
                 cursor.execute(EMAIL_STATE_SCHEMA_SQL)
                 cursor.execute(EMAIL_SEEN_SCHEMA_SQL)
 
@@ -305,6 +328,20 @@ class ApartmentStore:
                 cursor.execute(
                     "ALTER TABLE listings ADD COLUMN `{0}` TEXT NOT NULL".format(column)
                 )
+
+    @staticmethod
+    def _migrate_emails_columns(cursor):
+        """Add email columns introduced after the table was created."""
+        cursor.execute(
+            "SELECT `COLUMN_NAME` FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='emails'"
+        )
+        existing = {row["COLUMN_NAME"] for row in cursor.fetchall()}
+        if "cc_address" not in existing:
+            cursor.execute(
+                "ALTER TABLE emails ADD COLUMN `cc_address` VARCHAR(1000) "
+                "NOT NULL DEFAULT '' AFTER `to_address`"
+            )
 
     @staticmethod
     def _migrate_status_column(cursor):
@@ -480,12 +517,20 @@ class ApartmentStore:
                         )
                         existing_ids.update(row["posting_id"] for row in cursor.fetchall())
 
+                    upsert_fields = list(CSV_FIELDS)
+                    if rows and "Contact email" in rows[0]:
+                        upsert_fields.append("Contact email")
                     values = [
-                        tuple(row[field] for field in CSV_FIELDS)
+                        tuple(row[field] for field in upsert_fields)
                         for row in rows
                     ]
+                    upsert_sql = (
+                        self._upsert_with_contact_sql
+                        if "Contact email" in upsert_fields
+                        else self._upsert_sql
+                    )
                     for value_chunk in chunks(values):
-                        cursor.executemany(self._upsert_sql, value_chunk)
+                        cursor.executemany(upsert_sql, value_chunk)
                 connection.commit()
             except Exception:
                 connection.rollback()
@@ -523,13 +568,14 @@ class ApartmentStore:
                 cursor.execute(
                     "INSERT INTO emails ("
                     "`posting_id`, `direction`, `from_address`, `to_address`, "
-                    "`subject`, `body`, `gmail_message_id`, `gmail_thread_id`, "
+                    "`cc_address`, `subject`, `body`, `gmail_message_id`, `gmail_thread_id`, "
                     "`message_id_header`, `in_reply_to_header`, `internal_date`"
-                    ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                    ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
                     "ON DUPLICATE KEY UPDATE `id`=`id`",
                     (
                         email["posting_id"], email["direction"],
                         email["from_address"], email["to_address"],
+                        email.get("cc_address", ""),
                         email["subject"], email["body"],
                         email["gmail_message_id"], email["gmail_thread_id"],
                         email["message_id_header"], email["in_reply_to_header"],
@@ -560,6 +606,27 @@ class ApartmentStore:
                 cursor.execute("SELECT * FROM emails WHERE `id`=%s", (email_id,))
                 row = cursor.fetchone()
         return self._serialize_email_row(row) if row else None
+
+    def outreach_posting_ids(self):
+        """Distinct posting ids that have at least one outbound email."""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT DISTINCT `posting_id` FROM emails "
+                    "WHERE `direction`='outbound' ORDER BY `posting_id`"
+                )
+                return [row["posting_id"] for row in cursor.fetchall()]
+
+    def mark_outreach_sent(self, posting_id):
+        """Move a pending/decided listing to 'in progress' once outreach is sent."""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE listings SET `status`='in progress', "
+                    "`updated_at`=UTC_TIMESTAMP(6) WHERE `posting_id`=%s "
+                    "AND `status` IN ('pending', 'interested', 'uninterested')",
+                    (posting_id,),
+                )
 
     def known_gmail_message_ids(self):
         with self._connect() as connection:
@@ -707,6 +774,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/email/config":
             self._send_json(200, self.server.emails.config_payload())
+            return
+        if path == "/api/emails/outreach":
+            try:
+                self._send_json(200, self.server.emails.outreach_status())
+            except (OSError, pymysql.MySQLError) as error:
+                self.log_error("Could not read outreach status from MySQL: %s", error)
+                self._send_error_json(500, "Could not read outreach status: " + str(error))
             return
         if path == "/api/emails":
             self._list_emails()

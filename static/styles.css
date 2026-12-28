@@ -1345,6 +1345,95 @@ body.dialog-open {
   }
 }
 
+/* -- Quick send + outreach columns and modals ---------------------------- */
+
+.outreach-column {
+  width: 118px;
+  white-space: nowrap;
+}
+
+.send-column {
+  width: 96px;
+  text-align: center;
+}
+
+.outreach-none {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.outreach-sent-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border: 1px solid #cfe3d7;
+  border-radius: 999px;
+  background: var(--green-soft);
+  color: var(--green);
+  font-size: 10px;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.view-outreach-button {
+  display: block;
+  margin-top: 3px;
+  padding: 2px 0;
+  font-size: 11.5px;
+}
+
+.quick-send-button {
+  min-height: 32px;
+  padding: 6px 16px;
+  border-color: #2563eb;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 12px;
+}
+
+.quick-send-button:hover:not(:disabled) {
+  border-color: #1d4ed8;
+  background: #1d4ed8;
+}
+
+.quick-send-button:disabled {
+  border-color: #dfe4de;
+  background: #e9ede9;
+  color: #97a29a;
+  cursor: not-allowed;
+}
+
+.quick-send-header {
+  margin-bottom: 4px;
+}
+
+.quick-send-form {
+  margin-top: 10px;
+}
+
+.quick-send-note {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.outreach-thread {
+  max-height: 420px;
+  margin-top: 14px;
+}
+
+.outreach-thread .email-message {
+  background: #fff;
+}
+
+.outreach-sync-note {
+  color: var(--muted);
+  font-size: 11px;
+}
+
 @media (min-width: 1200px) {
   .filter-grid {
     grid-template-columns: minmax(210px, 1.4fr) minmax(135px, 0.7fr) minmax(115px, 0.6fr) minmax(180px, 1fr) minmax(220px, 1fr) minmax(220px, 1fr);

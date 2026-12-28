@@ -56,7 +56,7 @@ Re-run the same command after the scraper produces a new CSV to insert new listi
 - Open the original Craigslist listing in a new tab.
 - Draft decisions for multiple listings, then click **Submit decisions** to save them in one MySQL transaction.
 - Refresh from MySQL after running a bulk import. Unsaved drafts are protected by a confirmation prompt.
-- **Gmail outreach** (optional, `docs/email-gmail.md`): send landlord emails from a listing's details dialog, and matched replies appear in the same thread view automatically. Outbound and matched inbound mail are labeled `Apartments` in Gmail.
+- **Gmail outreach** (optional, `docs/email-gmail.md`): quick-send landlord emails from a confirmation dialog on each listing row (recipient, Cc, and body are pre-filled and editable), and matched replies appear in the outreach thread modal automatically. Sending outreach moves the listing to `in progress`. Outbound and matched inbound mail are labeled `Apartments` in Gmail.
 
 Availability dates are displayed exactly as imported. For sorting, common formats such as `now`, `12/21/26`, `12/23`, `dec 29`, and `January 9, 2027` are normalized. Missing or unrecognized dates always appear at the end.
 
@@ -145,13 +145,15 @@ The unit tests cover CSV validation, HTTP behavior with an in-memory store, and 
 - `POST /api/listings/bulk` — transactionally insert or update listings from a raw `text/csv` or `application/csv` request body without changing workflow statuses.
 - `GET /api/health` — checks both the web process and its MySQL connection.
 - `GET /api/email/config` — whether Gmail outreach is configured, the sending address, poll interval, and the last sync status.
+- `GET /api/emails/outreach` — posting ids that already have at least one outbound outreach email (drives the greyed-out Send buttons).
 - `GET /api/emails?postingId=...` — one listing's email thread (outbound + matched inbound), oldest first.
-- `POST /api/email/send` — send one outreach or reply. `postingId` and `to` are required (`mailto:` prefixes are accepted); omit `subject`/`body` to use the generated outreach template, and pass `replyToEmailId` to reply within an existing thread (sets `In-Reply-To`/`References` and reuses the Gmail thread). Example:
+- `POST /api/email/send` — send one outreach or reply. `postingId` and `to` are required (`mailto:` prefixes are accepted); `cc` is an optional comma-separated list (empty string sends without a Cc header); omit `subject`/`body` to use the generated outreach template, and pass `replyToEmailId` to reply within an existing thread (sets `In-Reply-To`/`References` and reuses the Gmail thread). A successful send also moves a pending/interested/uninterested listing to `in progress`. Example:
 
   ```json
   {
     "postingId": "8021233785",
     "to": "landlord@example.com",
+    "cc": "nguyen.jenie@gmail.com",
     "subject": "Apartment inquiry — Sunny studio",
     "body": "Hi, is this still available?"
   }

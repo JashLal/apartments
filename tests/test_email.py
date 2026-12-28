@@ -26,12 +26,13 @@ class FakeTransport:
     def label_id(self, name="Apartments"):
         return "LabelId_Apartments"
 
-    def send_message(self, to, subject, body, thread_id=None, in_reply_to=None, references=None):
+    def send_message(self, to, subject, body, cc=None,
+                     thread_id=None, in_reply_to=None, references=None):
         index = len(self.sent) + 1
         gmail_id = "gm-out-{}".format(index)
         thread = thread_id or "th-{}".format(index)
         self.sent.append({
-            "to": to, "subject": subject, "body": body,
+            "to": to, "subject": subject, "body": body, "cc": cc,
             "thread_id": thread_id, "in_reply_to": in_reply_to,
             "references": references,
         })
@@ -112,7 +113,25 @@ class GmailHelperTests(unittest.TestCase):
         )
         self.assertEqual(message["In-Reply-To"], "<abc@x>")
         self.assertEqual(message["References"], "<abc@x>")
+        self.assertNotIn("Cc", message)
         self.assertIn("Body text", message.get_content())
+
+        with_cc = gmail.build_mime_message(
+            "me@example.com", "l@example.com", "Hello", "Body text",
+            cc="nguyen.jenie@gmail.com",
+        )
+        self.assertEqual(with_cc["Cc"], "nguyen.jenie@gmail.com")
+
+    def test_clean_cc_accepts_lists_and_rejects_garbage(self):
+        self.assertEqual(gmail.clean_cc(""), "")
+        self.assertEqual(gmail.clean_cc(None), "")
+        self.assertEqual(gmail.clean_cc("a@b.co"), "a@b.co")
+        self.assertEqual(
+            gmail.clean_cc(" a@b.co , c@d.co "),
+            "a@b.co, c@d.co",
+        )
+        with self.assertRaises(ValueError):
+            gmail.clean_cc("a@b.co, not-an-email")
 
     def test_from_environment_uses_default_and_overridden_sync_query(self):
         environ = {
@@ -255,6 +274,44 @@ class EmailOutreachTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as context:
             urlopen(self.base_url + "/api/emails")
         self.assertEqual(context.exception.code, 400)
+
+    def test_send_with_cc_sets_in_progress_and_outreach_status(self):
+        result = self.send_outreach(
+            to="landlord@example.com",
+            cc="nguyen.jenie@gmail.com",
+            body="intentionally left empty",
+            subject="",
+        )
+        email = result["email"]
+        self.assertEqual(email["cc"], "nguyen.jenie@gmail.com")
+        self.assertEqual(email["body"], "intentionally left empty")
+        self.assertEqual(self.transport.sent[0]["cc"], "nguyen.jenie@gmail.com")
+        self.assertEqual(self.store.emails[0]["cc_address"], "nguyen.jenie@gmail.com")
+
+        # Outreach sent: the listing moves to "in progress" and is reported
+        # by the outreach-status endpoint so the UI can grey out Send.
+        self.assertEqual(self.store.rows["2001"]["Status"], "in progress")
+        with urlopen(self.base_url + "/api/emails/outreach") as response:
+            status = json.load(response)
+        self.assertEqual(status, {"ok": True, "postingIds": ["2001"]})
+
+        # A non-decision status is left untouched.
+        self.store.rows["2002"]["Status"] = "unavailable"
+        self.send_outreach(posting_id="2002")
+        self.assertEqual(self.store.rows["2002"]["Status"], "unavailable")
+        with urlopen(self.base_url + "/api/emails/outreach") as response:
+            status = json.load(response)
+        self.assertEqual(status["postingIds"], ["2001", "2002"])
+
+    def test_send_validates_cc_and_allows_removing_it(self):
+        with self.assertRaises(HTTPError) as context:
+            self.send_outreach(cc="nguyen.jenie@gmail.com, not-an-email")
+        self.assertEqual(context.exception.code, 400)
+
+        # An emptied Cc line sends without a Cc header at all.
+        result = self.send_outreach(cc="   ")
+        self.assertEqual(result["email"]["cc"], "")
+        self.assertIsNone(self.transport.sent[0]["cc"])
 
     def test_reply_within_thread_sets_in_reply_to_headers(self):
         self.send_outreach()

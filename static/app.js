@@ -23,7 +23,7 @@
     "Availability date", "Date added", "Date posted", "Date updated", "Date Scraped",
     "Bedrooms", "Bathrooms",
     "Sq ft", "Lease terms", "Laundry (in-unit / on-site / none)", "Pet policy",
-    "Building amenities", "Posting ID", "New this run (Y/N)", "Possible repost",
+    "Building amenities", "Contact email", "Posting ID", "New this run (Y/N)", "Possible repost",
     "Scam warning signs", "Missing info", "Notes",
   ];
   const DETAIL_LABELS = {
@@ -39,6 +39,9 @@
     "America/Los_Angeles": "PT",
   };
   const DEFAULT_TIMEZONE = "America/New_York";
+  // Quick-send confirmation defaults (editable in the dialog before sending).
+  const DEFAULT_OUTREACH_CC = "nguyen.jenie@gmail.com";
+  const DEFAULT_OUTREACH_BODY = "intentionally left empty";
   const WIDE_DETAILS = new Set([
     "Building amenities", "Possible repost", "Scam warning signs", "Missing info", "Notes",
   ]);
@@ -53,10 +56,13 @@
     lastModified: null,
     timezone: DEFAULT_TIMEZONE,
     emailConfig: null,
-    emailRequest: 0,
-    emails: [],
-    emailSending: false,
-    replyToEmailId: null,
+    outreachSent: new Set(),
+    outreachRequest: 0,
+    outreachEmails: [],
+    outreachId: null,
+    quickSendId: null,
+    quickSendReplyTo: null,
+    quickSendSending: false,
   };
 
   const elements = {
@@ -102,15 +108,25 @@
     dialogDetails: document.getElementById("dialog-details"),
     dialogLink: document.getElementById("dialog-link"),
     dialogSubmit: document.getElementById("dialog-submit"),
-    emailSection: document.getElementById("email-section"),
-    emailFrom: document.getElementById("email-from-address"),
-    emailThread: document.getElementById("email-thread"),
-    emailCompose: document.getElementById("email-compose"),
-    emailTo: document.getElementById("email-to"),
-    emailSubject: document.getElementById("email-subject"),
-    emailBody: document.getElementById("email-body"),
-    emailComposeReset: document.getElementById("email-compose-reset"),
-    emailSend: document.getElementById("email-send-button"),
+    quickSendDialog: document.getElementById("quick-send-dialog"),
+    quickSendClose: document.getElementById("quick-send-close"),
+    quickSendTitle: document.getElementById("quick-send-title"),
+    quickSendLocation: document.getElementById("quick-send-location"),
+    quickSendForm: document.getElementById("quick-send-form"),
+    quickSendTo: document.getElementById("quick-send-to"),
+    quickSendCc: document.getElementById("quick-send-cc"),
+    quickSendSubject: document.getElementById("quick-send-subject"),
+    quickSendBody: document.getElementById("quick-send-body"),
+    quickSendCancel: document.getElementById("quick-send-cancel"),
+    quickSendSubmit: document.getElementById("quick-send-submit"),
+    outreachDialog: document.getElementById("outreach-dialog"),
+    outreachClose: document.getElementById("outreach-close"),
+    outreachCloseFooter: document.getElementById("outreach-close-footer"),
+    outreachTitle: document.getElementById("outreach-dialog-title"),
+    outreachLocation: document.getElementById("outreach-dialog-location"),
+    outreachBadge: document.getElementById("outreach-dialog-badge"),
+    outreachThread: document.getElementById("outreach-thread"),
+    outreachSyncNote: document.getElementById("outreach-sync-note"),
     toast: document.getElementById("toast"),
     toastMessage: document.getElementById("toast-message"),
   };
@@ -527,7 +543,47 @@
     } else {
       link.hidden = true;
     }
+
+    configureOutreachCells(fragment, listing);
     return fragment;
+  }
+
+  function configureOutreachCells(fragment, listing) {
+    const sent = state.outreachSent.has(listing.id);
+    const outreachCell = fragment.querySelector('[data-cell="outreach"]');
+    outreachCell.replaceChildren(...createOutreachContents(listing, sent));
+
+    const sendButton = fragment.querySelector('[data-action="quick-send"]');
+    sendButton.setAttribute("aria-label", `Quick send outreach for ${listing.title}`);
+    if (sent) {
+      sendButton.disabled = true;
+      sendButton.textContent = "Sent";
+      sendButton.title = "Outreach has already been sent for this listing.";
+    } else if (!emailEnabled()) {
+      sendButton.disabled = true;
+      sendButton.title = "Gmail outreach is not configured.";
+    } else {
+      sendButton.title = "Quick send an outreach email to this listing's contact.";
+    }
+  }
+
+  function createOutreachContents(listing, sent) {
+    if (!sent) {
+      const none = document.createElement("span");
+      none.className = "outreach-none";
+      none.textContent = "Not sent";
+      return [none];
+    }
+    const pill = document.createElement("span");
+    pill.className = "outreach-sent-pill";
+    pill.textContent = "Sent";
+    const view = document.createElement("button");
+    view.type = "button";
+    view.className = "text-button view-outreach-button";
+    view.dataset.action = "view-outreach";
+    view.textContent = "View outreach";
+    view.setAttribute("aria-label", `View the outreach thread for ${listing.title}`);
+    return [pill, view];
   }
 
   function renderListings() {
@@ -639,6 +695,7 @@
       elements.loadingMessage.hidden = true;
       elements.errorMessage.hidden = true;
       renderAll();
+      loadOutreachStatus();
     } catch (error) {
       elements.loadingMessage.hidden = true;
       if (!state.loaded) {
@@ -694,6 +751,13 @@
     toastTimer = window.setTimeout(() => { elements.toast.hidden = true; }, isError ? 7000 : 4200);
   }
 
+  function syncDialogOpenClass() {
+    const anyOpen = [
+      elements.dialog, elements.quickSendDialog, elements.outreachDialog,
+    ].some((dialog) => dialog.open);
+    document.body.classList.toggle("dialog-open", anyOpen);
+  }
+
   async function loadEmailConfig() {
     try {
       const response = await fetch("/api/email/config", { cache: "no-store" });
@@ -701,43 +765,22 @@
     } catch (_error) {
       state.emailConfig = { gmailConfigured: false };
     }
-    if (elements.dialog.open && state.activeId) renderEmailSection(state.activeId);
+    renderListings();
   }
 
   function emailEnabled() {
     return Boolean(state.emailConfig && state.emailConfig.gmailConfigured);
   }
 
-  async function loadEmails(postingId) {
-    const request = ++state.emailRequest;
+  async function loadOutreachStatus() {
     try {
-      const response = await fetch(
-        `/api/emails?postingId=${encodeURIComponent(postingId)}`,
-        { cache: "no-store" },
-      );
+      const response = await fetch("/api/emails/outreach", { cache: "no-store" });
       const payload = await responseJson(response);
-      if (request !== state.emailRequest || state.activeId !== postingId) return;
-      state.emails = payload.emails || [];
-      renderEmails();
-    } catch (error) {
-      if (request !== state.emailRequest) return;
-      state.emails = [];
-      renderEmails();
-      showToast(`Couldn’t load the email thread: ${error.message}`, true);
+      state.outreachSent = new Set(payload.postingIds || []);
+    } catch (_error) {
+      state.outreachSent = new Set();
     }
-  }
-
-  function renderEmails() {
-    const fragment = document.createDocumentFragment();
-    if (!state.emails.length) {
-      const empty = document.createElement("p");
-      empty.className = "email-empty";
-      empty.textContent = "No emails yet for this listing.";
-      fragment.append(empty);
-    } else {
-      state.emails.forEach((email) => fragment.append(createEmailCard(email)));
-    }
-    elements.emailThread.replaceChildren(fragment);
+    renderListings();
   }
 
   function createEmailCard(email) {
@@ -753,9 +796,14 @@
 
     const participants = document.createElement("span");
     participants.className = "email-participants";
-    participants.textContent = email.direction === "outbound"
-      ? `to ${text(email.to) || "unknown"}`
-      : `from ${text(email.from) || "unknown"}`;
+    if (email.direction === "outbound") {
+      const cc = text(email.cc);
+      participants.textContent = cc
+        ? `to ${text(email.to) || "unknown"} · cc ${cc}`
+        : `to ${text(email.to) || "unknown"}`;
+    } else {
+      participants.textContent = `from ${text(email.from) || "unknown"}`;
+    }
     meta.append(participants);
 
     const date = document.createElement("time");
@@ -779,80 +827,10 @@
       reply.type = "button";
       reply.className = "text-button email-reply-button";
       reply.textContent = "Reply";
-      reply.addEventListener("click", () => startReply(email));
+      reply.addEventListener("click", () => openQuickSend(email.postingId, email));
       card.append(reply);
     }
     return card;
-  }
-
-  function startReply(email) {
-    state.replyToEmailId = email.id;
-    elements.emailTo.value = text(email.from);
-    elements.emailSubject.value = "Re: " + text(email.subject).replace(/^\s*(re|fw|fwd)\s*:\s*/i, "");
-    elements.emailBody.value = "";
-    updateComposeUi();
-    elements.emailCompose.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    elements.emailBody.focus();
-  }
-
-  function resetCompose() {
-    state.replyToEmailId = null;
-    elements.emailCompose.reset();
-    updateComposeUi();
-  }
-
-  function updateComposeUi() {
-    const sending = state.emailSending;
-    elements.emailSend.disabled = sending || !elements.emailTo.value.trim();
-    elements.emailSend.querySelector("span").textContent = sending ? "Sending…" : "Send email";
-    elements.emailComposeReset.disabled = sending;
-  }
-
-  async function sendEmail() {
-    if (state.emailSending || !state.activeId) return;
-    const postingId = state.activeId;
-    const payload = {
-      postingId,
-      to: elements.emailTo.value.trim(),
-      subject: elements.emailSubject.value.trim(),
-      body: elements.emailBody.value,
-    };
-    if (state.replyToEmailId) payload.replyToEmailId = state.replyToEmailId;
-    state.emailSending = true;
-    updateComposeUi();
-    let successMessage = "";
-    let errorMessage = "";
-    try {
-      const response = await fetch("/api/email/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      await responseJson(response);
-      successMessage = `Email sent to ${payload.to}.`;
-      resetCompose();
-    } catch (error) {
-      errorMessage = error.message;
-    } finally {
-      state.emailSending = false;
-      updateComposeUi();
-    }
-    if (successMessage) showToast(successMessage);
-    if (errorMessage) showToast(`Couldn’t send the email: ${errorMessage}`, true);
-    loadEmails(postingId);
-  }
-
-  function renderEmailSection(postingId) {
-    const enabled = emailEnabled();
-    elements.emailSection.hidden = !enabled;
-    if (!enabled) return;
-    elements.emailFrom.textContent = state.emailConfig.fromAddress
-      ? `Sends from ${state.emailConfig.fromAddress}`
-      : "";
-    state.emails = [];
-    renderEmails();
-    resetCompose();
-    loadEmails(postingId);
   }
 
   function openListing(postingId) {
@@ -864,7 +842,163 @@
       elements.dialog.showModal();
       document.body.classList.add("dialog-open");
     }
-    renderEmailSection(postingId);
+  }
+
+  // -- quick send (confirmation dialog) ------------------------------------
+
+  function openQuickSend(postingId, replyEmail = null) {
+    const listing = state.listings.find((item) => item.id === postingId);
+    if (!listing) return;
+    if (!replyEmail && state.outreachSent.has(postingId)) return;
+    state.quickSendId = postingId;
+    state.quickSendReplyTo = replyEmail ? replyEmail.id : null;
+    elements.quickSendTitle.textContent = replyEmail
+      ? `Reply — ${listing.title}`
+      : listing.title;
+    const location = [listing.raw.Neighborhood, listing.raw.Address]
+      .filter((value) => !isMissing(value));
+    elements.quickSendLocation.textContent = location.length
+      ? location.join(" · ") : "Location not listed";
+
+    if (replyEmail) {
+      elements.quickSendTo.value = text(replyEmail.from);
+      elements.quickSendSubject.value = "Re: " + text(replyEmail.subject)
+        .replace(/^\s*(re|fw|fwd)\s*:\s*/i, "");
+      elements.quickSendBody.value = "";
+      elements.quickSendBody.placeholder = "Leave blank to send the default reply";
+    } else {
+      elements.quickSendTo.value = text(listing.raw["Contact email"]);
+      elements.quickSendSubject.value = listing.title
+        ? `Apartment inquiry — ${listing.title}` : "Apartment inquiry";
+      elements.quickSendBody.value = DEFAULT_OUTREACH_BODY;
+      elements.quickSendBody.placeholder = "Leave blank to send the default outreach message";
+    }
+    elements.quickSendCc.value = DEFAULT_OUTREACH_CC;
+
+    updateQuickSendUi();
+    if (!elements.quickSendDialog.open) {
+      elements.quickSendDialog.showModal();
+      document.body.classList.add("dialog-open");
+    }
+    elements.quickSendTo.focus();
+  }
+
+  function closeQuickSend() {
+    if (state.quickSendSending) return;
+    elements.quickSendDialog.close();
+  }
+
+  function updateQuickSendUi() {
+    const sending = state.quickSendSending;
+    elements.quickSendForm
+      .querySelectorAll("input, textarea, button")
+      .forEach((control) => {
+        if (control === elements.quickSendSubmit) return;
+        control.disabled = sending;
+      });
+    elements.quickSendSubmit.disabled = sending || !elements.quickSendTo.value.trim();
+    elements.quickSendSubmit.querySelector("span").textContent = sending
+      ? "Sending…" : "Send email";
+  }
+
+  async function sendQuickEmail() {
+    if (state.quickSendSending || !state.quickSendId) return;
+    const postingId = state.quickSendId;
+    const payload = {
+      postingId,
+      to: elements.quickSendTo.value.trim(),
+      cc: elements.quickSendCc.value.trim(),
+      subject: elements.quickSendSubject.value.trim(),
+      body: elements.quickSendBody.value,
+    };
+    if (state.quickSendReplyTo) payload.replyToEmailId = state.quickSendReplyTo;
+    state.quickSendSending = true;
+    updateQuickSendUi();
+    let successMessage = "";
+    let errorMessage = "";
+    try {
+      const response = await fetch("/api/email/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      await responseJson(response);
+      successMessage = `Email sent to ${payload.to}.`;
+    } catch (error) {
+      errorMessage = error.message;
+    } finally {
+      state.quickSendSending = false;
+      updateQuickSendUi();
+    }
+    if (successMessage) {
+      state.outreachSent.add(postingId);
+      const listing = state.listings.find((item) => item.id === postingId);
+      if (listing) {
+        listing.savedStatus = "in progress";
+        listing.draftStatus = "in progress";
+      }
+      elements.quickSendDialog.close();
+      renderAll();
+      if (state.outreachId === postingId) loadOutreachEmails(postingId);
+      showToast(successMessage);
+    }
+    if (errorMessage) showToast(`Couldn’t send the email: ${errorMessage}`, true);
+  }
+
+  // -- outreach thread modal ------------------------------------------------
+
+  function openOutreach(postingId) {
+    const listing = state.listings.find((item) => item.id === postingId);
+    if (!listing) return;
+    state.outreachId = postingId;
+    elements.outreachTitle.textContent = listing.title;
+    const location = [listing.raw.Neighborhood, listing.raw.Address]
+      .filter((value) => !isMissing(value));
+    elements.outreachLocation.textContent = location.length
+      ? location.join(" · ") : "Location not listed";
+    setStatusBadge(elements.outreachBadge, listing.savedStatus);
+    const lastSync = state.emailConfig && formatTimestamp(state.emailConfig.lastSyncAt);
+    elements.outreachSyncNote.textContent = lastSync
+      ? `Last reply check: ${lastSync}` : "";
+    state.outreachEmails = [];
+    renderOutreachThread();
+    if (!elements.outreachDialog.open) {
+      elements.outreachDialog.showModal();
+      document.body.classList.add("dialog-open");
+    }
+    loadOutreachEmails(postingId);
+  }
+
+  async function loadOutreachEmails(postingId) {
+    const request = ++state.outreachRequest;
+    try {
+      const response = await fetch(
+        `/api/emails?postingId=${encodeURIComponent(postingId)}`,
+        { cache: "no-store" },
+      );
+      const payload = await responseJson(response);
+      if (request !== state.outreachRequest || state.outreachId !== postingId) return;
+      state.outreachEmails = payload.emails || [];
+      renderOutreachThread();
+    } catch (error) {
+      if (request !== state.outreachRequest) return;
+      state.outreachEmails = [];
+      renderOutreachThread();
+      showToast(`Couldn’t load the outreach thread: ${error.message}`, true);
+    }
+  }
+
+  function renderOutreachThread() {
+    const fragment = document.createDocumentFragment();
+    if (!state.outreachEmails.length) {
+      const empty = document.createElement("p");
+      empty.className = "email-empty";
+      empty.textContent = "No emails yet for this listing.";
+      fragment.append(empty);
+    } else {
+      state.outreachEmails.forEach((email) => fragment.append(createEmailCard(email)));
+    }
+    elements.outreachThread.replaceChildren(fragment);
   }
 
   function renderDialog(postingId) {
@@ -962,6 +1096,14 @@
       openListing(row.dataset.id);
       return;
     }
+    if (event.target.closest('[data-action="quick-send"]')) {
+      openQuickSend(row.dataset.id);
+      return;
+    }
+    if (event.target.closest('[data-action="view-outreach"]')) {
+      openOutreach(row.dataset.id);
+      return;
+    }
     if (event.target.closest("a, button, input, label, select")) return;
     openListing(row.dataset.id);
   });
@@ -970,18 +1112,43 @@
     if (state.activeId) updateDraft(state.activeId, elements.dialogStatus.value);
   });
   elements.dialogClose.addEventListener("click", () => elements.dialog.close());
-  elements.emailCompose.addEventListener("submit", (event) => {
+
+  elements.quickSendForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    sendEmail();
+    sendQuickEmail();
   });
-  elements.emailCompose.addEventListener("input", updateComposeUi);
-  elements.emailComposeReset.addEventListener("click", resetCompose);
+  elements.quickSendForm.addEventListener("input", updateQuickSendUi);
+  elements.quickSendClose.addEventListener("click", closeQuickSend);
+  elements.quickSendCancel.addEventListener("click", closeQuickSend);
+  elements.quickSendDialog.addEventListener("click", (event) => {
+    if (event.target === elements.quickSendDialog) closeQuickSend();
+  });
+  elements.quickSendDialog.addEventListener("close", () => {
+    state.quickSendId = null;
+    state.quickSendReplyTo = null;
+    state.quickSendSending = false;
+    elements.quickSendForm.reset();
+    syncDialogOpenClass();
+  });
+
+  elements.outreachClose.addEventListener("click", () => elements.outreachDialog.close());
+  elements.outreachCloseFooter.addEventListener("click", () => elements.outreachDialog.close());
+  elements.outreachDialog.addEventListener("click", (event) => {
+    if (event.target === elements.outreachDialog) elements.outreachDialog.close();
+  });
+  elements.outreachDialog.addEventListener("close", () => {
+    state.outreachId = null;
+    state.outreachRequest += 1;
+    state.outreachEmails = [];
+    syncDialogOpenClass();
+  });
+
   elements.dialog.addEventListener("click", (event) => {
     if (event.target === elements.dialog) elements.dialog.close();
   });
   elements.dialog.addEventListener("close", () => {
-    document.body.classList.remove("dialog-open");
     state.activeId = null;
+    syncDialogOpenClass();
   });
 
   document.addEventListener("click", (event) => {

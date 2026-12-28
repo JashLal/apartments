@@ -155,7 +155,7 @@
 
       <div class="table-shell" id="table-shell" hidden>
         <table>
-          <caption class="sr-only">Apartment listings. Pending, interested, and uninterested listings have an interest dropdown. Choose a decision, then use Submit decisions.</caption>
+          <caption class="sr-only">Apartment listings. Pending, interested, and uninterested listings have an interest dropdown. Choose a decision, then use Submit decisions. Use the Quick send button to send an outreach email; the Outreach column links to the email thread once one has been sent.</caption>
           <thead>
             <tr>
               <th class="interest-column" scope="col">Interested</th>
@@ -168,6 +168,8 @@
               <th scope="col">Lease terms</th>
               <th class="sqft-column" scope="col">Sq. ft.</th>
               <th class="link-column" scope="col"><span class="sr-only">Craigslist link</span></th>
+              <th class="outreach-column" scope="col">Outreach</th>
+              <th class="send-column" scope="col">Quick send</th>
             </tr>
           </thead>
           <tbody id="listings-body"></tbody>
@@ -218,42 +220,6 @@
       </div>
       <dl class="details-grid" id="dialog-details"></dl>
 
-      <section class="email-section" id="email-section" aria-labelledby="email-heading" hidden>
-        <div class="section-heading email-heading">
-          <div>
-            <p class="section-kicker">Gmail outreach</p>
-            <h3 id="email-heading">Email thread</h3>
-          </div>
-          <span class="email-from-address" id="email-from-address"></span>
-        </div>
-        <div class="email-thread" id="email-thread" aria-live="polite">
-          <p class="email-empty" id="email-empty">No emails yet for this listing.</p>
-        </div>
-        <form class="email-compose" id="email-compose">
-          <div class="email-compose-fields">
-            <label class="field">
-              <span>To</span>
-              <input id="email-to" type="email" placeholder="Reply address from the Craigslist post" autocomplete="off" spellcheck="false">
-            </label>
-            <label class="field">
-              <span>Subject</span>
-              <input id="email-subject" type="text" placeholder="Apartment inquiry" autocomplete="off">
-            </label>
-            <label class="field field-email-body">
-              <span>Message</span>
-              <textarea id="email-body" rows="6" placeholder="Leave blank to send the default outreach message"></textarea>
-            </label>
-          </div>
-          <div class="email-compose-actions">
-            <button type="button" class="text-button" id="email-compose-reset">Clear</button>
-            <button type="submit" class="button button-primary" id="email-send-button" disabled>
-              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 11 18-8-8 18-2-8-8-2z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span>Send email</span>
-            </button>
-          </div>
-        </form>
-      </section>
-
       <div class="dialog-actions">
         <a class="button button-secondary" id="dialog-link" target="_blank" rel="noopener noreferrer">
           Open on Craigslist
@@ -289,8 +255,82 @@
           <span class="sr-only">Open on Craigslist</span>
         </a>
       </td>
+      <td class="outreach-column" data-cell="outreach"></td>
+      <td class="send-column">
+        <button class="button quick-send-button" type="button" data-action="quick-send">Send</button>
+      </td>
     </tr>
   </template>
+
+  <dialog id="quick-send-dialog" aria-labelledby="quick-send-title">
+    <div class="dialog-content">
+      <div class="dialog-topbar">
+        <span class="dialog-kicker">Quick send</span>
+        <button class="icon-button" id="quick-send-close" type="button" aria-label="Close quick send">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="dialog-header quick-send-header">
+        <div>
+          <h2 id="quick-send-title"></h2>
+          <p id="quick-send-location"></p>
+        </div>
+      </div>
+      <form class="email-compose quick-send-form" id="quick-send-form">
+        <p class="quick-send-note">Confirm the outreach email before it goes out. Edit any field, or clear the Cc line to send without a copy.</p>
+        <div class="email-compose-fields quick-send-fields">
+          <label class="field">
+            <span>To (Craigslist reply address)</span>
+            <input id="quick-send-to" type="email" placeholder="Reply address from the Craigslist post" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>Cc</span>
+            <input id="quick-send-cc" type="text" placeholder="Optional comma-separated addresses" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field field-email-body quick-send-subject-field">
+            <span>Subject</span>
+            <input id="quick-send-subject" type="text" placeholder="Apartment inquiry" autocomplete="off">
+          </label>
+          <label class="field field-email-body">
+            <span>Message</span>
+            <textarea id="quick-send-body" rows="8" placeholder="Leave blank to send the default outreach message"></textarea>
+          </label>
+        </div>
+        <div class="email-compose-actions">
+          <button type="button" class="button button-quiet" id="quick-send-cancel">Cancel</button>
+          <button type="submit" class="button button-primary quick-send-submit" id="quick-send-submit">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 11 18-8-8 18-2-8-8-2z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Send email</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="outreach-dialog" aria-labelledby="outreach-dialog-title">
+    <div class="dialog-content">
+      <div class="dialog-topbar">
+        <span class="dialog-kicker">Gmail outreach</span>
+        <button class="icon-button" id="outreach-close" type="button" aria-label="Close outreach thread">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="dialog-header">
+        <div>
+          <h2 id="outreach-dialog-title"></h2>
+          <p id="outreach-dialog-location"></p>
+        </div>
+        <span class="status-pill status-in-progress" id="outreach-dialog-badge">In progress</span>
+      </div>
+      <div class="email-thread outreach-thread" id="outreach-thread" aria-live="polite">
+        <p class="email-empty">No emails yet for this listing.</p>
+      </div>
+      <div class="dialog-actions">
+        <span class="outreach-sync-note" id="outreach-sync-note"></span>
+        <button class="button button-secondary" id="outreach-close-footer" type="button">Close</button>
+      </div>
+    </div>
+  </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden>
     <span class="toast-icon" aria-hidden="true"></span>
