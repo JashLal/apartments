@@ -278,7 +278,7 @@ def normalize_search_item(item):
         "date": parse_datestr(pick(item, *KEYS["date"])),
         "lat": lat,
         "lon": lon,
-        "pid": pick(item, *KEYS["pid"]),
+        "pid": (str(p) if (p := pick(item, *KEYS["pid"])) is not None else None),
     }
 
 
