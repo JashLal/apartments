@@ -66,8 +66,10 @@ services:
       # shared external "frontend" network instead of this published port.
       - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8000}:8000"
     networks:
-      - default
-      - frontend
+      default:
+      frontend:
+        aliases:
+          - apartments
     depends_on:
       mysql:
         condition: service_healthy
@@ -80,7 +82,7 @@ services:
 
 networks:
   # The PC's existing reverse-proxy network (same one rivalry-fitness uses).
-  # The dashboard joins it with the alias below, so nginx routes
+  # The dashboard joins it with the alias "apartments", so nginx routes
   # apartments.uxj.io -> http://apartments:8000 over Docker DNS.
   # Create it once on any host that doesn't have it yet:
   #   docker network create frontend
