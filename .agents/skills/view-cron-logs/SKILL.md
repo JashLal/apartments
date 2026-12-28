@@ -7,16 +7,16 @@ description: Inspect the hourly Craigslist scraper cron job's logs, verify the l
 
 The hourly Craigslist scraper/import job is scheduled in the user's crontab
 (`0 * * * *`) and runs
-`/home/jash/Development/craiglist-cron/scripts/update_listings.sh`, appending
+`/home/jash/Development/apartments/scripts/update_listings.sh`, appending
 output to the log file below.
 
 ## Log location
 
 ```bash
-tail -n 100 /home/jash/Development/craiglist-cron/logs/cron.log
+tail -n 100 /home/jash/Development/apartments/logs/cron.log
 ```
 
-- Watch it live: `tail -f /home/jash/Development/craiglist-cron/logs/cron.log`
+- Watch it live: `tail -f /home/jash/Development/apartments/logs/cron.log`
 - The scraper's own progress lines (per-listing messages) also go into this
   log via stderr — everything from one run is between one
   `[timestamp] Starting scraper:` line and the final
@@ -39,14 +39,14 @@ Useful filters:
 
 ```bash
 # All step summaries (skip per-listing noise)
-grep '^\[' /home/jash/Development/craiglist-cron/logs/cron.log
+grep '^\[' /home/jash/Development/apartments/logs/cron.log
 
 # Only failures / warnings
-grep -E 'ERROR|WARN|error:|failed|skipping' /home/jash/Development/craiglist-cron/logs/cron.log
+grep -E 'ERROR|WARN|error:|failed|skipping' /home/jash/Development/apartments/logs/cron.log
 
 # Everything from the most recent run
 awk '/Starting scraper/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' \
-    /home/jash/Development/craiglist-cron/logs/cron.log
+    /home/jash/Development/apartments/logs/cron.log
 ```
 
 ## Check the last run
@@ -71,7 +71,7 @@ awk '/Starting scraper/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' \
 - `ERROR: dashboard failed to become healthy; skipping import.` — the stack
   didn't come up; inspect with
   `docker-compose ps` and `docker-compose logs dashboard` / `logs mysql`
-  (run from `/home/jash/Development/craiglist-cron`).
+  (run from `/home/jash/Development/apartments`).
 - `curl: (22)` or a JSON `"error"` in the `Import response` line — the bulk
   API rejected the upload (empty/duplicate posting IDs, unknown columns,
   malformed rows, body over 25 MiB). The import is transactional, so the

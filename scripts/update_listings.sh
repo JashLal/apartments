@@ -110,7 +110,7 @@ fi
 
 # -------------------------------------------------------------- import -----
 log "Importing deduplicated CSV via bulk upload API..."
-RESPONSE=$(curl --fail --silent \
+RESPONSE=$(curl --fail --silent --max-time 120 \
     -H 'Content-Type: text/csv; charset=utf-8' \
     --data-binary @"$UPLOAD_CSV" \
     "$BULK_URL")
