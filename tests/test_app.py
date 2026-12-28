@@ -1,4 +1,5 @@
 import csv
+import base64
 import io
 import json
 import threading
@@ -6,10 +7,12 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import gmail
 from app import (
     CSV_FIELDS,
     DashboardHandler,
     DashboardServer,
+    EmailService,
     StatusTransitionError,
     UnknownListingsError,
     parse_listings_csv,
@@ -41,6 +44,9 @@ class InMemoryStore:
             stored.pop("Interested", None)
             stored.setdefault("Status", "pending")
             self.rows[stored["Posting ID"]] = stored
+        self.emails = []
+        self.email_state = {}
+        self.seen = []
 
     def health(self):
         pass
@@ -82,6 +88,82 @@ class InMemoryStore:
             stored.setdefault("Status", "pending")
             self.rows[posting_id] = stored
         return {"imported": len(rows), "inserted": len(rows) - existing, "updated": existing}
+
+    # -- email thread store ----------------------------------------------
+
+    def get_listing(self, posting_id):
+        row = self.rows.get(posting_id)
+        return dict(row) if row else None
+
+    def insert_email(self, email):
+        if any(row["gmail_message_id"] == email["gmail_message_id"] for row in self.emails):
+            return None
+        row = {
+            "id": len(self.emails) + 1,
+            "created_at": "2026-12-28T12:00:00+00:00",
+            **email,
+        }
+        self.emails.append(row)
+        return dict(row)
+
+    def list_emails(self, posting_id):
+        return [dict(row) for row in self.emails if row["posting_id"] == posting_id]
+
+    def get_email(self, email_id):
+        for row in self.emails:
+            if row["id"] == email_id:
+                return dict(row)
+        return None
+
+    def known_gmail_message_ids(self):
+        return {row["gmail_message_id"] for row in self.emails}
+
+    def outbound_match_sets(self):
+        message_ids, thread_ids = set(), set()
+        for row in self.emails:
+            if row["direction"] != "outbound":
+                continue
+            if row["gmail_thread_id"]:
+                thread_ids.add(row["gmail_thread_id"])
+            for token in str(row["message_id_header"] or "").split():
+                token = token.strip("<>").lower()
+                if token:
+                    message_ids.add(token)
+        return message_ids, thread_ids
+
+    def posting_for_thread_id(self, thread_id):
+        for row in self.emails:
+            if row["direction"] == "outbound" and row["gmail_thread_id"] == thread_id:
+                return row["posting_id"]
+        return None
+
+    def posting_for_message_id(self, message_id):
+        normalized = str(message_id or "").strip("<>").lower()
+        for row in self.emails:
+            if row["direction"] != "outbound":
+                continue
+            tokens = {
+                token.strip("<>").lower()
+                for token in str(row["message_id_header"] or "").split()
+            }
+            if normalized in tokens:
+                return row["posting_id"]
+        return None
+
+    def get_email_state(self, name):
+        return self.email_state.get(name)
+
+    def set_email_state(self, name, value):
+        self.email_state[name] = value
+
+    def seen_gmail_message_ids(self):
+        return set(self.seen)
+
+    def mark_gmail_message_seen(self, gmail_message_id):
+        self.seen.append(gmail_message_id)
+
+    def prune_seen_messages(self, days=14):
+        pass
 
 
 class CsvValidationTests(unittest.TestCase):

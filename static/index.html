@@ -217,6 +217,43 @@
         </label>
       </div>
       <dl class="details-grid" id="dialog-details"></dl>
+
+      <section class="email-section" id="email-section" aria-labelledby="email-heading" hidden>
+        <div class="section-heading email-heading">
+          <div>
+            <p class="section-kicker">Gmail outreach</p>
+            <h3 id="email-heading">Email thread</h3>
+          </div>
+          <span class="email-from-address" id="email-from-address"></span>
+        </div>
+        <div class="email-thread" id="email-thread" aria-live="polite">
+          <p class="email-empty" id="email-empty">No emails yet for this listing.</p>
+        </div>
+        <form class="email-compose" id="email-compose">
+          <div class="email-compose-fields">
+            <label class="field">
+              <span>To</span>
+              <input id="email-to" type="email" placeholder="Reply address from the Craigslist post" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>Subject</span>
+              <input id="email-subject" type="text" placeholder="Apartment inquiry" autocomplete="off">
+            </label>
+            <label class="field field-email-body">
+              <span>Message</span>
+              <textarea id="email-body" rows="6" placeholder="Leave blank to send the default outreach message"></textarea>
+            </label>
+          </div>
+          <div class="email-compose-actions">
+            <button type="button" class="text-button" id="email-compose-reset">Clear</button>
+            <button type="submit" class="button button-primary" id="email-send-button" disabled>
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 11 18-8-8 18-2-8-8-2z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Send email</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
       <div class="dialog-actions">
         <a class="button button-secondary" id="dialog-link" target="_blank" rel="noopener noreferrer">
           Open on Craigslist

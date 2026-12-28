@@ -28,6 +28,14 @@ services:
       MYSQL_DATABASE: ${MYSQL_DATABASE:-apartments}
       MYSQL_USER: ${MYSQL_USER:-apartments}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-apartments}
+      # Gmail outreach (docs/email-gmail.md). Leave unset in .env to disable.
+      GMAIL_OAUTH_CLIENT_ID: ${GMAIL_OAUTH_CLIENT_ID:-}
+      GMAIL_OAUTH_CLIENT_SECRET: ${GMAIL_OAUTH_CLIENT_SECRET:-}
+      GMAIL_OAUTH_REFRESH_TOKEN: ${GMAIL_OAUTH_REFRESH_TOKEN:-}
+      GMAIL_FROM_ADDRESS: ${GMAIL_FROM_ADDRESS:-}
+      GMAIL_POLL_SECONDS: ${GMAIL_POLL_SECONDS:-60}
+      # Optional: override the inbound fallback search query.
+      GMAIL_SYNC_QUERY: ${GMAIL_SYNC_QUERY:-}
     ports:
       - "127.0.0.1:${PORT:-8000}:8000"
     depends_on:

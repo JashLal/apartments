@@ -56,6 +56,7 @@ Re-run the same command after the scraper produces a new CSV to insert new listi
 - Open the original Craigslist listing in a new tab.
 - Draft decisions for multiple listings, then click **Submit decisions** to save them in one MySQL transaction.
 - Refresh from MySQL after running a bulk import. Unsaved drafts are protected by a confirmation prompt.
+- **Gmail outreach** (optional, `docs/email-gmail.md`): send landlord emails from a listing's details dialog, and matched replies appear in the same thread view automatically. Outbound and matched inbound mail are labeled `Apartments` in Gmail.
 
 Availability dates are displayed exactly as imported. For sorting, common formats such as `now`, `12/21/26`, `12/23`, `dec 29`, and `January 9, 2027` are normalized. Missing or unrecognized dates always appear at the end.
 
@@ -71,8 +72,40 @@ Compose uses these local-development defaults:
 | `MYSQL_ROOT_PASSWORD` | `apartments-root` |
 | `MYSQL_PORT` (host) | `3306` |
 | `PORT` (dashboard host) | `8000` |
+| `GMAIL_OAUTH_CLIENT_ID` / `GMAIL_OAUTH_CLIENT_SECRET` | unset (outreach disabled) |
+| `GMAIL_OAUTH_REFRESH_TOKEN` | unset (outreach disabled) |
+| `GMAIL_FROM_ADDRESS` | unset (outreach disabled) |
+| `GMAIL_POLL_SECONDS` | `60` (`0` disables polling) |
 
 Set passwords through a local `.env` file for any non-local deployment. The MySQL container exposes `127.0.0.1:3306` by default for local administration; remove its `ports` section if only the dashboard should have network access.
+
+## Gmail outreach
+
+The dashboard can send and receive landlord email through the Gmail API using your own account (`docs/email-gmail.md` for the full design). One-time setup:
+
+1. **GCP console** (~30 minutes, see `docs/email-gmail.md` for the detailed checklist): create a project, enable the Gmail API, configure an External OAuth consent screen with the `gmail.send` + `gmail.modify` scopes, add your own address as a test user, and create a **Desktop app** OAuth client.
+2. **Authorize once** — this opens a browser, captures a refresh token, and verifies it against `users/me/profile`:
+
+   ```bash
+   GMAIL_OAUTH_CLIENT_ID=... GMAIL_OAUTH_CLIENT_SECRET=... \
+     python3 scripts/gmail_auth.py
+   ```
+
+3. **Store the credentials** in `.env` (gitignored) and rebuild:
+
+   ```dotenv
+   GMAIL_OAUTH_CLIENT_ID=...
+   GMAIL_OAUTH_CLIENT_SECRET=...
+   GMAIL_OAUTH_REFRESH_TOKEN=...
+   GMAIL_FROM_ADDRESS=jlal170700@gmail.com
+   GMAIL_POLL_SECONDS=60
+   ```
+
+4. `docker-compose up -d --build`, then open any listing's details dialog — the **Email thread** section appears with a compose form.
+
+While the consent screen is in **Testing** status, refresh tokens expire after 7 days: either re-run the bootstrap script weekly, or publish the app to production (free; shows an "unverified app" banner that is harmless for single-user use) to make the token durable.
+
+Receiving works by polling — and it only ever *reads* mail the app can attribute to its own sends. The steady-state path is `history.list`: a cheap incremental call that returns new message ids + thread ids (no content); the app fetches full content only for threads it sent to. The broad `from:-me newer_than:7d` header scan is only a fallback for the first run (or after long offline) — it excludes Gmail's bulk categories (`-category:promotions` etc.) so only person-to-person mail is examined, and every message it rejects is recorded in the `email_seen` table so it is never fetched again. Until the first outreach email is sent, no scan runs at all. A background thread (interval `GMAIL_POLL_SECONDS`, `0` disables) drives the loop, capped at 50 candidates per pass to stay inside Gmail's per-minute quota. Replies match a stored outbound `Message-ID` (`In-Reply-To`/`References`) or the Gmail `threadId`; personal mail that does not match is never stored or modified. Set `GMAIL_SYNC_QUERY` to override the fallback query. `POST /api/emails/sync` triggers a sync on demand. An `Apartments` label is applied to outbound sends and matched replies, and the stored `historyId` makes later polls incremental.
 
 ## Run the dashboard without Docker
 
@@ -92,7 +125,7 @@ python3 -m unittest discover -s tests -v
 node --check static/app.js
 ```
 
-The unit tests cover CSV validation and HTTP behavior with an in-memory store. The Docker seed workflow and API queries exercise the actual MySQL store.
+The unit tests cover CSV validation, HTTP behavior with an in-memory store, and the Gmail outreach flow (send, reply threading, and the scoped inbound polling) with a fake transport. The Docker seed workflow and API queries exercise the actual MySQL store.
 
 ## API
 
@@ -111,3 +144,18 @@ The unit tests cover CSV validation and HTTP behavior with an in-memory store. T
 - `POST /api/interested` — legacy boolean adapter for `/api/status`; `true` maps to interested and `false` to uninterested.
 - `POST /api/listings/bulk` — transactionally insert or update listings from a raw `text/csv` or `application/csv` request body without changing workflow statuses.
 - `GET /api/health` — checks both the web process and its MySQL connection.
+- `GET /api/email/config` — whether Gmail outreach is configured, the sending address, poll interval, and the last sync status.
+- `GET /api/emails?postingId=...` — one listing's email thread (outbound + matched inbound), oldest first.
+- `POST /api/email/send` — send one outreach or reply. `postingId` and `to` are required (`mailto:` prefixes are accepted); omit `subject`/`body` to use the generated outreach template, and pass `replyToEmailId` to reply within an existing thread (sets `In-Reply-To`/`References` and reuses the Gmail thread). Example:
+
+  ```json
+  {
+    "postingId": "8021233785",
+    "to": "landlord@example.com",
+    "subject": "Apartment inquiry — Sunny studio",
+    "body": "Hi, is this still available?"
+  }
+  ```
+
+  Errors: `400` invalid payload, `409` unknown posting ID, `503` Gmail not configured, `502` Gmail API failure.
+- `POST /api/emails/sync` — run one inbound polling pass immediately; returns `{"ok": true, "newMessages": n, "candidates": m}`.

@@ -52,6 +52,11 @@
     saving: false,
     lastModified: null,
     timezone: DEFAULT_TIMEZONE,
+    emailConfig: null,
+    emailRequest: 0,
+    emails: [],
+    emailSending: false,
+    replyToEmailId: null,
   };
 
   const elements = {
@@ -97,6 +102,15 @@
     dialogDetails: document.getElementById("dialog-details"),
     dialogLink: document.getElementById("dialog-link"),
     dialogSubmit: document.getElementById("dialog-submit"),
+    emailSection: document.getElementById("email-section"),
+    emailFrom: document.getElementById("email-from-address"),
+    emailThread: document.getElementById("email-thread"),
+    emailCompose: document.getElementById("email-compose"),
+    emailTo: document.getElementById("email-to"),
+    emailSubject: document.getElementById("email-subject"),
+    emailBody: document.getElementById("email-body"),
+    emailComposeReset: document.getElementById("email-compose-reset"),
+    emailSend: document.getElementById("email-send-button"),
     toast: document.getElementById("toast"),
     toastMessage: document.getElementById("toast-message"),
   };
@@ -680,6 +694,167 @@
     toastTimer = window.setTimeout(() => { elements.toast.hidden = true; }, isError ? 7000 : 4200);
   }
 
+  async function loadEmailConfig() {
+    try {
+      const response = await fetch("/api/email/config", { cache: "no-store" });
+      state.emailConfig = await responseJson(response);
+    } catch (_error) {
+      state.emailConfig = { gmailConfigured: false };
+    }
+    if (elements.dialog.open && state.activeId) renderEmailSection(state.activeId);
+  }
+
+  function emailEnabled() {
+    return Boolean(state.emailConfig && state.emailConfig.gmailConfigured);
+  }
+
+  async function loadEmails(postingId) {
+    const request = ++state.emailRequest;
+    try {
+      const response = await fetch(
+        `/api/emails?postingId=${encodeURIComponent(postingId)}`,
+        { cache: "no-store" },
+      );
+      const payload = await responseJson(response);
+      if (request !== state.emailRequest || state.activeId !== postingId) return;
+      state.emails = payload.emails || [];
+      renderEmails();
+    } catch (error) {
+      if (request !== state.emailRequest) return;
+      state.emails = [];
+      renderEmails();
+      showToast(`Couldn’t load the email thread: ${error.message}`, true);
+    }
+  }
+
+  function renderEmails() {
+    const fragment = document.createDocumentFragment();
+    if (!state.emails.length) {
+      const empty = document.createElement("p");
+      empty.className = "email-empty";
+      empty.textContent = "No emails yet for this listing.";
+      fragment.append(empty);
+    } else {
+      state.emails.forEach((email) => fragment.append(createEmailCard(email)));
+    }
+    elements.emailThread.replaceChildren(fragment);
+  }
+
+  function createEmailCard(email) {
+    const card = document.createElement("article");
+    card.className = `email-message email-${email.direction}`;
+
+    const meta = document.createElement("div");
+    meta.className = "email-meta";
+    const pill = document.createElement("span");
+    pill.className = `email-direction email-direction-${email.direction}`;
+    pill.textContent = email.direction === "outbound" ? "Sent" : "Received";
+    meta.append(pill);
+
+    const participants = document.createElement("span");
+    participants.className = "email-participants";
+    participants.textContent = email.direction === "outbound"
+      ? `to ${text(email.to) || "unknown"}`
+      : `from ${text(email.from) || "unknown"}`;
+    meta.append(participants);
+
+    const date = document.createElement("time");
+    const formatted = formatTimestamp(email.date);
+    if (formatted !== null) date.textContent = formatted;
+    meta.append(date);
+    card.append(meta);
+
+    const subject = document.createElement("p");
+    subject.className = "email-subject";
+    subject.textContent = text(email.subject) || "(no subject)";
+    card.append(subject);
+
+    const body = document.createElement("pre");
+    body.className = "email-body";
+    body.textContent = text(email.body) || "(empty message)";
+    card.append(body);
+
+    if (email.direction === "inbound") {
+      const reply = document.createElement("button");
+      reply.type = "button";
+      reply.className = "text-button email-reply-button";
+      reply.textContent = "Reply";
+      reply.addEventListener("click", () => startReply(email));
+      card.append(reply);
+    }
+    return card;
+  }
+
+  function startReply(email) {
+    state.replyToEmailId = email.id;
+    elements.emailTo.value = text(email.from);
+    elements.emailSubject.value = "Re: " + text(email.subject).replace(/^\s*(re|fw|fwd)\s*:\s*/i, "");
+    elements.emailBody.value = "";
+    updateComposeUi();
+    elements.emailCompose.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    elements.emailBody.focus();
+  }
+
+  function resetCompose() {
+    state.replyToEmailId = null;
+    elements.emailCompose.reset();
+    updateComposeUi();
+  }
+
+  function updateComposeUi() {
+    const sending = state.emailSending;
+    elements.emailSend.disabled = sending || !elements.emailTo.value.trim();
+    elements.emailSend.querySelector("span").textContent = sending ? "Sending…" : "Send email";
+    elements.emailComposeReset.disabled = sending;
+  }
+
+  async function sendEmail() {
+    if (state.emailSending || !state.activeId) return;
+    const postingId = state.activeId;
+    const payload = {
+      postingId,
+      to: elements.emailTo.value.trim(),
+      subject: elements.emailSubject.value.trim(),
+      body: elements.emailBody.value,
+    };
+    if (state.replyToEmailId) payload.replyToEmailId = state.replyToEmailId;
+    state.emailSending = true;
+    updateComposeUi();
+    let successMessage = "";
+    let errorMessage = "";
+    try {
+      const response = await fetch("/api/email/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      await responseJson(response);
+      successMessage = `Email sent to ${payload.to}.`;
+      resetCompose();
+    } catch (error) {
+      errorMessage = error.message;
+    } finally {
+      state.emailSending = false;
+      updateComposeUi();
+    }
+    if (successMessage) showToast(successMessage);
+    if (errorMessage) showToast(`Couldn’t send the email: ${errorMessage}`, true);
+    loadEmails(postingId);
+  }
+
+  function renderEmailSection(postingId) {
+    const enabled = emailEnabled();
+    elements.emailSection.hidden = !enabled;
+    if (!enabled) return;
+    elements.emailFrom.textContent = state.emailConfig.fromAddress
+      ? `Sends from ${state.emailConfig.fromAddress}`
+      : "";
+    state.emails = [];
+    renderEmails();
+    resetCompose();
+    loadEmails(postingId);
+  }
+
   function openListing(postingId) {
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing) return;
@@ -689,6 +864,7 @@
       elements.dialog.showModal();
       document.body.classList.add("dialog-open");
     }
+    renderEmailSection(postingId);
   }
 
   function renderDialog(postingId) {
@@ -794,6 +970,12 @@
     if (state.activeId) updateDraft(state.activeId, elements.dialogStatus.value);
   });
   elements.dialogClose.addEventListener("click", () => elements.dialog.close());
+  elements.emailCompose.addEventListener("submit", (event) => {
+    event.preventDefault();
+    sendEmail();
+  });
+  elements.emailCompose.addEventListener("input", updateComposeUi);
+  elements.emailComposeReset.addEventListener("click", resetCompose);
   elements.dialog.addEventListener("click", (event) => {
     if (event.target === elements.dialog) elements.dialog.close();
   });
@@ -816,5 +998,6 @@
   elements.timezone.value = state.timezone;
   updateStatusFilter();
   renderSelection();
+  loadEmailConfig();
   loadListings();
 })();

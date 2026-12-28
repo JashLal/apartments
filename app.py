@@ -6,14 +6,22 @@ import io
 import json
 import mimetypes
 import os
+import threading
 import time
 from datetime import timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pymysql
 from pymysql.cursors import DictCursor
+
+import gmail
+from email_service import (
+    EmailService,
+    EmailValidationError,
+    UnknownListingError,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -60,6 +68,51 @@ FIELD_TO_COLUMN = {
 LISTING_FIELDS = tuple(FIELD_TO_COLUMN)
 # Workflow status is owned by /api/status, not by the scraper or bulk imports.
 CSV_FIELDS = tuple(field for field in LISTING_FIELDS if field != "Status")
+
+# Gmail outreach threads (docs/email-gmail.md). Outbound rows store the
+# identifiers Gmail assigns (message id, threadId, Message-ID header) so
+# inbound polling can attribute replies to a posting; inbound rows exist only
+# for positively matched messages.
+EMAILS_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS emails (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `posting_id` VARCHAR(128) NOT NULL,
+  `direction` VARCHAR(16) NOT NULL,
+  `from_address` VARCHAR(320) NOT NULL DEFAULT '',
+  `to_address` VARCHAR(320) NOT NULL DEFAULT '',
+  `subject` VARCHAR(998) NOT NULL DEFAULT '',
+  `body` MEDIUMTEXT NOT NULL,
+  `gmail_message_id` VARCHAR(128) NOT NULL DEFAULT '',
+  `gmail_thread_id` VARCHAR(128) NOT NULL DEFAULT '',
+  `message_id_header` VARCHAR(4000) NOT NULL DEFAULT '',
+  `in_reply_to_header` VARCHAR(4000) NOT NULL DEFAULT '',
+  `internal_date` DATETIME(6) NULL DEFAULT NULL,
+  `created_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+    ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_emails_gmail_message_id` (`gmail_message_id`),
+  KEY `idx_emails_posting` (`posting_id`),
+  KEY `idx_emails_thread` (`gmail_thread_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""
+
+EMAIL_STATE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS email_sync_state (
+  `name` VARCHAR(64) NOT NULL PRIMARY KEY,
+  `value` VARCHAR(255) NOT NULL DEFAULT '',
+  `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+    ON UPDATE CURRENT_TIMESTAMP(6)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""
+
+# Gmail message ids that were polled once and positively did NOT match an
+# apartment thread. Persisting them keeps the poller from re-fetching (and
+# re-spending quota on) unrelated personal mail on every pass; rows age out
+# with the 7-day search window.
+EMAIL_SEEN_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS email_seen (
+  `gmail_message_id` VARCHAR(128) NOT NULL PRIMARY KEY,
+  `seen_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""
 
 
 def is_interested(value):
@@ -152,7 +205,8 @@ class ApartmentStore:
     def __init__(self, connection_config=None):
         self.connection_config = dict(connection_config or {})
         self._schema_sql = self._build_schema_sql()
-        self._select_sql = self._build_select_sql()
+        self._select_base_sql = self._build_select_sql()
+        self._select_sql = self._select_base_sql + " ORDER BY `posting_id`"
         self._upsert_sql = self._build_upsert_sql()
 
     @classmethod
@@ -211,7 +265,7 @@ class ApartmentStore:
             "`{}` AS `{}`".format(column, field)
             for field, column in FIELD_TO_COLUMN.items()
         ]
-        return "SELECT " + ", ".join(columns) + ", `updated_at` FROM listings ORDER BY `posting_id`"
+        return "SELECT " + ", ".join(columns) + ", `updated_at` FROM listings"
 
     @staticmethod
     def _build_upsert_sql():
@@ -234,6 +288,9 @@ class ApartmentStore:
                 cursor.execute(self._schema_sql)
                 self._migrate_status_column(cursor)
                 self._migrate_missing_columns(cursor)
+                cursor.execute(EMAILS_SCHEMA_SQL)
+                cursor.execute(EMAIL_STATE_SCHEMA_SQL)
+                cursor.execute(EMAIL_SEEN_SCHEMA_SQL)
 
     @staticmethod
     def _migrate_missing_columns(cursor):
@@ -441,6 +498,164 @@ class ApartmentStore:
             "updated": updated,
         }
 
+    # -- email threads -----------------------------------------------------
+
+    def get_listing(self, posting_id):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    self._select_base_sql + " WHERE `posting_id`=%s LIMIT 1",
+                    (posting_id,),
+                )
+                return cursor.fetchone() or None
+
+    @staticmethod
+    def _serialize_email_row(row):
+        row = dict(row)
+        row["internal_date"] = utc_isoformat(row.get("internal_date"))
+        row["created_at"] = utc_isoformat(row.get("created_at"))
+        return row
+
+    def insert_email(self, email):
+        """Insert one thread message; returns the row, or None when a duplicate."""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO emails ("
+                    "`posting_id`, `direction`, `from_address`, `to_address`, "
+                    "`subject`, `body`, `gmail_message_id`, `gmail_thread_id`, "
+                    "`message_id_header`, `in_reply_to_header`, `internal_date`"
+                    ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                    "ON DUPLICATE KEY UPDATE `id`=`id`",
+                    (
+                        email["posting_id"], email["direction"],
+                        email["from_address"], email["to_address"],
+                        email["subject"], email["body"],
+                        email["gmail_message_id"], email["gmail_thread_id"],
+                        email["message_id_header"], email["in_reply_to_header"],
+                        email["internal_date"],
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    return None
+                cursor.execute(
+                    "SELECT * FROM emails WHERE `id`=%s", (cursor.lastrowid,)
+                )
+                return self._serialize_email_row(cursor.fetchone())
+
+    def list_emails(self, posting_id):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT * FROM emails WHERE `posting_id`=%s "
+                    "ORDER BY COALESCE(`internal_date`, `created_at`), `id`",
+                    (posting_id,),
+                )
+                rows = cursor.fetchall()
+        return [self._serialize_email_row(row) for row in rows]
+
+    def get_email(self, email_id):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT * FROM emails WHERE `id`=%s", (email_id,))
+                row = cursor.fetchone()
+        return self._serialize_email_row(row) if row else None
+
+    def known_gmail_message_ids(self):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT `gmail_message_id` FROM emails")
+                return {row["gmail_message_id"] for row in cursor.fetchall()}
+
+    def outbound_match_sets(self):
+        """(stored outbound Message-ID ids, stored outbound threadIds)."""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT `gmail_thread_id`, `message_id_header` FROM emails "
+                    "WHERE `direction`='outbound'"
+                )
+                rows = cursor.fetchall()
+        message_ids = set()
+        thread_ids = set()
+        for row in rows:
+            for token in str(row["message_id_header"] or "").split():
+                token = token.strip("<>").lower()
+                if token:
+                    message_ids.add(token)
+            if row["gmail_thread_id"]:
+                thread_ids.add(row["gmail_thread_id"])
+        return message_ids, thread_ids
+
+    def _posting_for(self, condition, parameters):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT `posting_id` FROM emails "
+                    "WHERE `direction`='outbound' AND " + condition + " LIMIT 1",
+                    parameters,
+                )
+                row = cursor.fetchone()
+        return row["posting_id"] if row else None
+
+    def posting_for_thread_id(self, thread_id):
+        return self._posting_for("`gmail_thread_id`=%s", (thread_id,))
+
+    def posting_for_message_id(self, message_id):
+        normalized = str(message_id or "").strip("<>").lower()
+        if not normalized:
+            return None
+        return self._posting_for(
+            "REPLACE(REPLACE(LOWER(`message_id_header`), '<', ''), '>', '')=%s",
+            (normalized,),
+        )
+
+    def get_email_state(self, name):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT `value` FROM email_sync_state WHERE `name`=%s", (name,)
+                )
+                row = cursor.fetchone()
+        return row["value"] if row else None
+
+    def set_email_state(self, name, value):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO email_sync_state (`name`, `value`) VALUES (%s, %s) "
+                    "ON DUPLICATE KEY UPDATE `value`=%s",
+                    (name, value, value),
+                )
+
+    def seen_gmail_message_ids(self):
+        """Message ids already polled and judged unmatchable (recent window)."""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT `gmail_message_id` FROM email_seen "
+                    "WHERE `seen_at` >= UTC_TIMESTAMP(6) - INTERVAL 14 DAY"
+                )
+                return {row["gmail_message_id"] for row in cursor.fetchall()}
+
+    def mark_gmail_message_seen(self, gmail_message_id):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO email_seen (`gmail_message_id`) VALUES (%s) "
+                    "ON DUPLICATE KEY UPDATE `seen_at`=CURRENT_TIMESTAMP(6)",
+                    (gmail_message_id,),
+                )
+
+    def prune_seen_messages(self, days=14):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM email_seen WHERE `seen_at` < UTC_TIMESTAMP(6) - INTERVAL %s DAY",
+                    (days,),
+                )
+
+
 
 class DashboardHandler(BaseHTTPRequestHandler):
     server_version = "ApartmentDashboard/2.0"
@@ -490,6 +705,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.log_error("MySQL health check failed: %s", error)
                 self._send_error_json(503, "MySQL is unavailable: " + str(error))
             return
+        if path == "/api/email/config":
+            self._send_json(200, self.server.emails.config_payload())
+            return
+        if path == "/api/emails":
+            self._list_emails()
+            return
         if path.startswith("/api/"):
             self._send_error_json(404, "API endpoint not found.")
             return
@@ -502,6 +723,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/listings/bulk":
             self._bulk_import()
+            return
+        if path == "/api/email/send":
+            self._send_email()
+            return
+        if path == "/api/emails/sync":
+            self._sync_emails()
             return
         self._send_error_json(404, "API endpoint not found.")
 
@@ -553,6 +780,60 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except (OSError, pymysql.MySQLError) as error:
             self.log_error("Could not import CSV into MySQL: %s", error)
             self._send_error_json(500, "Could not import listings: " + str(error))
+
+    def _read_json_body(self):
+        content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            self._send_error_json(415, "Content-Type must be application/json.")
+            return None
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > MAX_REQUEST_BYTES:
+            self._send_error_json(413, "Request body is empty or too large.")
+            return None
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def _list_emails(self):
+        try:
+            posting_id = (parse_qs(urlsplit(self.path).query).get("postingId") or [""])[0].strip()
+            if not posting_id or len(posting_id) > 128:
+                self._send_error_json(400, "A non-empty postingId query parameter is required.")
+                return
+            self._send_json(200, self.server.emails.list_thread(posting_id))
+        except (OSError, pymysql.MySQLError) as error:
+            self.log_error("Could not read emails from MySQL: %s", error)
+            self._send_error_json(500, "Could not read emails: " + str(error))
+
+    def _send_email(self):
+        try:
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            email_row = self.server.emails.send(payload)
+            self._send_json(200, {"ok": True, "email": email_row})
+        except UnknownListingError as error:
+            self._send_error_json(409, str(error) + " Refresh the listings and try again.")
+        except (EmailValidationError, ValueError, TypeError, json.JSONDecodeError) as error:
+            self._send_error_json(400, "Invalid request: " + str(error))
+        except gmail.GmailConfigError as error:
+            self._send_error_json(503, str(error))
+        except gmail.GmailError as error:
+            self.log_error("Gmail send failed: %s", error)
+            self._send_error_json(502, "Gmail send failed: " + str(error))
+        except (OSError, pymysql.MySQLError) as error:
+            self.log_error("Could not save the email to MySQL: %s", error)
+            self._send_error_json(500, "Could not save the email: " + str(error))
+
+    def _sync_emails(self):
+        try:
+            self._send_json(200, self.server.emails.sync())
+        except gmail.GmailConfigError as error:
+            self._send_error_json(503, str(error))
+        except gmail.GmailError as error:
+            self.log_error("Gmail sync failed: %s", error)
+            self._send_error_json(502, "Gmail sync failed: " + str(error))
+        except (OSError, pymysql.MySQLError) as error:
+            self.log_error("Could not save synced emails to MySQL: %s", error)
+            self._send_error_json(500, "Could not save synced emails: " + str(error))
 
     @staticmethod
     def _validate_changes(payload):
@@ -628,9 +909,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, store):
+    def __init__(self, address, handler, store, emails=None):
         self.store = store
+        self.emails = emails if emails is not None else EmailService(store)
         super().__init__(address, handler)
+
+
+def _email_poll_loop(service, interval):
+    """Background inbound polling (docs/email-gmail.md: the poller)."""
+    while True:
+        try:
+            result = service.sync()
+            if result["newMessages"]:
+                print(
+                    "Email poll: {} new matched repl{}".format(
+                        result["newMessages"],
+                        "y" if result["newMessages"] == 1 else "ies",
+                    ),
+                    flush=True,
+                )
+        except gmail.GmailError as error:
+            print("Email poll failed: " + str(error), flush=True)
+        except (OSError, pymysql.MySQLError) as error:
+            print("Email poll could not reach MySQL: " + str(error), flush=True)
+        time.sleep(interval)
 
 
 def main():
@@ -639,7 +941,18 @@ def main():
     startup_timeout = int(os.environ.get("MYSQL_STARTUP_TIMEOUT", "90"))
     store = ApartmentStore.from_environment()
     store.wait_until_ready(timeout=startup_timeout)
-    server = DashboardServer((host, port), DashboardHandler, store)
+
+    transport = None
+    poll_seconds = 0
+    if gmail.GmailTransport.is_configured():
+        transport = gmail.GmailTransport.from_environment()
+        poll_seconds = int(os.environ.get("GMAIL_POLL_SECONDS", "60"))
+        print("Gmail outreach: sending as " + transport.from_address, flush=True)
+    else:
+        print("Gmail outreach disabled: GMAIL_* environment variables not set.", flush=True)
+    emails = EmailService(store, transport, poll_seconds or None)
+
+    server = DashboardServer((host, port), DashboardHandler, store, emails)
     print("Apartment dashboard: http://{}:{}".format(host, port), flush=True)
     print(
         "MySQL: {}:{}/{}".format(
@@ -649,6 +962,17 @@ def main():
         ),
         flush=True,
     )
+    if transport and poll_seconds > 0:
+        threading.Thread(
+            target=_email_poll_loop, args=(emails, poll_seconds),
+            daemon=True, name="gmail-poller",
+        ).start()
+        print(
+            "Email polling: every {} seconds; POST /api/emails/sync to sync now.".format(
+                poll_seconds
+            ),
+            flush=True,
+        )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

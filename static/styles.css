@@ -1159,6 +1159,192 @@ body.dialog-open {
   to { opacity: 1; transform: translateY(0); }
 }
 
+/* -- Gmail outreach (email thread view + compose) ------------------------ */
+
+.email-section {
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.email-heading {
+  margin-bottom: 12px;
+}
+
+.email-heading h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.email-from-address {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.email-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.email-empty {
+  margin: 4px 0 0;
+  padding: 12px 14px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.email-message {
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fbfcfa;
+}
+
+.email-inbound {
+  border-color: #cfe3d7;
+  background: var(--green-soft);
+}
+
+.email-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.email-direction {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.email-direction-outbound {
+  background: #e4eae5;
+  color: #3d4c42;
+}
+
+.email-direction-inbound {
+  background: var(--green);
+  color: #fff;
+}
+
+.email-participants {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #59675f;
+  font-size: 11.5px;
+}
+
+.email-meta time {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.email-subject {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.email-body {
+  margin: 0;
+  color: #35463b;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.email-reply-button {
+  margin-top: 8px;
+  padding: 0;
+}
+
+.email-compose {
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fbfcfa;
+}
+
+.email-compose-fields {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr);
+  gap: 12px;
+}
+
+.field-email-body {
+  grid-column: 1 / -1;
+}
+
+.email-compose input[type="email"],
+.email-compose input[type="text"] {
+  width: 100%;
+  height: 39px;
+  padding: 8px 10px;
+  border: 1px solid #d7ded7;
+  border-radius: 7px;
+  background-color: #fff;
+  color: var(--ink);
+  font-size: 12px;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.email-compose textarea {
+  width: 100%;
+  min-height: 110px;
+  padding: 9px 10px;
+  border: 1px solid #d7ded7;
+  border-radius: 7px;
+  background-color: #fff;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.55;
+  resize: vertical;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.email-compose input:hover,
+.email-compose textarea:hover {
+  border-color: #b6c2b9;
+}
+
+.email-compose input:focus,
+.email-compose textarea:focus {
+  border-color: var(--green);
+  box-shadow: 0 0 0 3px rgba(23, 107, 77, 0.08);
+}
+
+.email-compose-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 14px;
+  margin-top: 12px;
+}
+
+@media (max-width: 600px) {
+  .email-compose-fields {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (min-width: 1200px) {
   .filter-grid {
     grid-template-columns: minmax(210px, 1.4fr) minmax(135px, 0.7fr) minmax(115px, 0.6fr) minmax(180px, 1fr) minmax(220px, 1fr) minmax(220px, 1fr);
