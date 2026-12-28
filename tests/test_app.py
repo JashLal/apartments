@@ -96,7 +96,7 @@ class CsvValidationTests(unittest.TestCase):
         self.assertEqual(rows[0]["Notes"], "Line one\nLine two")
 
     def test_legacy_interested_and_status_columns_are_ignored(self):
-        self.assertEqual(len(CSV_FIELDS), 27)
+        self.assertEqual(len(CSV_FIELDS), 28)
         self.assertNotIn("Status", CSV_FIELDS)
         body = csv_bytes(
             [listing("1001", Interested="Y", Status="unavailable")],

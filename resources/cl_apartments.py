@@ -6,6 +6,10 @@ Search: studio or 1BR, max $4,500, min 450 sqft, dogs OK, 4.2 mi radius.
 
 Output: resources/apartments.csv — one row per listing, matched on Posting ID.
   - New listings are appended (Date added, New this run = Y).
+  - Date posted / Date updated are full ISO 8601 timestamps, normalized to
+    UTC ("Date updated" is "Not listed" unless Craigslist reports an edit).
+  - Legacy date-only Date posted values are upgraded to full timestamps once
+    a listing's detail page supplies one; otherwise never overwritten.
   - Existing rows are kept forever; blank/"Not listed" cells get filled,
     but never overwritten.
   - Your Notes column is never touched.
@@ -55,7 +59,7 @@ MAX_PRICE = 4500
 MIN_SQFT = 450
 
 COLUMNS = [
-    "Date added", "Date posted", "New this run (Y/N)", "Posting ID", "Title", "Address",
+    "Date added", "Date posted", "Date updated", "New this run (Y/N)", "Posting ID", "Title", "Address",
     "Unit number", "Neighborhood", "Tier", "Neighborhood confidence",
     "Bedrooms", "Bathrooms", "Sq ft", "Base rent", "Total monthly rent", "Extra fees",
     "Deposit", "Availability date", "Lease terms", "Laundry (in-unit / on-site / none)",
@@ -132,24 +136,50 @@ def parse_float(v):
         return float(m.group()) if m else None
 
 
+def to_utc_iso(value):
+    """ISO 8601 string -> full UTC ISO timestamp.
+
+    Craigslist offsets lack a colon (e.g. 2026-12-09T16:08:42-0800) and
+    Python < 3.11's fromisoformat rejects those, so normalize the offset
+    before parsing. Unparseable input is returned as-is (stripped)."""
+    if value is None:
+        return ""
+    s = str(value).strip()
+    if not s:
+        return ""
+    s = s.replace("Z", "+00:00")
+    s = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", s)
+    try:
+        parsed = datetime.fromisoformat(s)
+    except ValueError:
+        return str(value).strip()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
 def parse_datestr(v):
+    """Search-API date values -> full UTC ISO timestamps.
+
+    Epoch seconds are converted directly; ISO strings keep their instant
+    (normalized to UTC). Legacy date-only strings pass through unchanged so
+    existing CSV values are never silently reinterpreted."""
     if v is None:
         return ""
     if isinstance(v, (int, float)):
         try:
-            return datetime.fromtimestamp(int(v), tz=timezone.utc).strftime("%Y-%m-%d")
+            return datetime.fromtimestamp(int(v), tz=timezone.utc).isoformat()
         except (ValueError, OSError, OverflowError):
             return str(v)
     s = str(v)
     if s.isdigit() and len(s) >= 10:
         try:
-            return datetime.fromtimestamp(int(s), tz=timezone.utc).strftime("%Y-%m-%d")
+            return datetime.fromtimestamp(int(s), tz=timezone.utc).isoformat()
         except (ValueError, OSError, OverflowError):
             return s
-    try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).strftime("%Y-%m-%d")
-    except ValueError:
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         return s
+    return to_utc_iso(s)
 
 
 def haversine_miles(lat1, lon1, lat2, lon2):
@@ -529,13 +559,24 @@ def parse_detail(html, base_rent):
     attrs = attr_spans(soup)
     d["_attrs"] = attrs
 
-    # date posted: the page shows "N days ago" but the <time> element
-    # carries the real timestamp, e.g. datetime="2026-12-09T16:08:42-0800"
-    t_el = soup.select_one("time[datetime]")
-    if t_el:
-        m = re.match(r"(\d{4}-\d{2}-\d{2})", t_el.get("datetime") or "")
-        if m:
-            d["date_posted"] = m.group(1)
+    # posted/updated timestamps: the page shows "N days ago" but the posting
+    # info block carries real ISO timestamps, e.g.
+    #   <p class="postinginfo reveal">updated: <time ... datetime="2026-12-22T10:00:54-0800">
+    # Both are normalized to UTC; "updated:" is only present when the poster
+    # has edited/renewed the listing.
+    for p_el in soup.select("p.postinginfo"):
+        label = p_el.get_text(" ", strip=True).lower()
+        t_el = p_el.find("time", attrs={"datetime": True})
+        if t_el is None:
+            continue
+        if label.startswith("posted:"):
+            d["date_posted"] = to_utc_iso(t_el.get("datetime"))
+        elif label.startswith("updated:"):
+            d["date_updated"] = to_utc_iso(t_el.get("datetime"))
+    if not d.get("date_posted"):
+        t_el = soup.select_one("time[datetime]")
+        if t_el:
+            d["date_posted"] = to_utc_iso(t_el.get("datetime"))
 
     # bedrooms / sqft from the housing line, e.g. "1BR / 1Ba apartment" "600 ft2".
     # New-site pages render the unit as "479ft 2" (space before the 2).
@@ -700,11 +741,31 @@ def blankish(v):
     return v is None or str(v).strip() in ("", "Not listed")
 
 
+DATE_COLUMNS = {"Date posted", "Date updated"}
+DATE_ONLY_RE = re.compile(r"\d{4}-\d{2}-\d{2}$")
+
+
+def is_full_timestamp(v):
+    return bool(re.match(r"\d{4}-\d{2}-\d{2}T", str(v or "")))
+
+
 def fill_blanks(old, new):
-    """Fill blank/'Not listed' cells of old row from new data. Never overwrites."""
+    """Fill blank/'Not listed' cells of old row from new data. Never overwrites,
+    with one deliberate exception: a legacy date-only Date posted/Date updated
+    value is upgraded to the full UTC timestamp for the same listing. Full
+    timestamps are never re-upgraded, so this converges after one pass."""
     changed = []
     for col, val in new.items():
         if col in PROTECTED or col in COMPUTED or col.startswith("_"):
+            continue
+        if (
+            col in DATE_COLUMNS
+            and not blankish(old.get(col))
+            and is_full_timestamp(val)
+            and DATE_ONLY_RE.fullmatch(str(old.get(col) or ""))
+        ):
+            old[col] = str(val)
+            changed.append(col)
             continue
         if blankish(old.get(col)) and not blankish(val):
             old[col] = str(val)
@@ -802,6 +863,7 @@ def main():
             "Extra fees": detail.get("extra_fees", "Not listed"),
             "Deposit": detail.get("deposit", "Not listed"),
             "Date posted": detail.get("date_posted") or l["date"] or "Not listed",
+            "Date updated": detail.get("date_updated") or "Not listed",
             "Availability date": detail.get("availability", "Not listed"),
             "Lease terms": detail.get("lease_terms", "Not listed"),
             "Laundry (in-unit / on-site / none)": detail.get("laundry", "Not listed"),

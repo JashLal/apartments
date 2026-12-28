@@ -29,6 +29,7 @@ CSV_CONTENT_TYPES = {"application/csv", "text/csv"}
 FIELD_TO_COLUMN = {
     "Date added": "date_added",
     "Date posted": "date_posted",
+    "Date updated": "date_updated",
     "New this run (Y/N)": "new_this_run",
     "Posting ID": "posting_id",
     "Title": "title",
@@ -232,6 +233,21 @@ class ApartmentStore:
             with connection.cursor() as cursor:
                 cursor.execute(self._schema_sql)
                 self._migrate_status_column(cursor)
+                self._migrate_missing_columns(cursor)
+
+    @staticmethod
+    def _migrate_missing_columns(cursor):
+        """Add scraper columns introduced after the table was created."""
+        cursor.execute(
+            "SELECT `COLUMN_NAME` FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='listings'"
+        )
+        existing = {row["COLUMN_NAME"] for row in cursor.fetchall()}
+        for field, column in FIELD_TO_COLUMN.items():
+            if column not in existing:
+                cursor.execute(
+                    "ALTER TABLE listings ADD COLUMN `{0}` TEXT NOT NULL".format(column)
+                )
 
     @staticmethod
     def _migrate_status_column(cursor):
@@ -315,6 +331,7 @@ class ApartmentStore:
             row = dict(database_row)
             row["Status"] = normalize_status(row.get("Status"))
             updated_at = row.pop("updated_at")
+            row["Date Scraped"] = utc_isoformat(updated_at)
             if last_modified is None or updated_at > last_modified:
                 last_modified = updated_at
             listings.append(row)

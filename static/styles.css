@@ -537,6 +537,10 @@ select:focus {
   font-weight: 500;
 }
 
+#timezone-select {
+  width: auto;
+}
+
 .table-shell {
   overflow-x: auto;
   border-top: 1px solid var(--line);

@@ -124,10 +124,21 @@
           <select id="sort-select">
             <option value="dateAdded:desc">Date added · newest first</option>
             <option value="dateAdded:asc">Date added · oldest first</option>
+            <option value="dateUpdated:desc">Date updated · newest first</option>
+            <option value="dateUpdated:asc">Date updated · oldest first</option>
+            <option value="dateScraped:desc">Date scraped · newest first</option>
+            <option value="dateScraped:asc">Date scraped · oldest first</option>
             <option value="availability:asc">Availability · soonest first</option>
             <option value="availability:desc">Availability · latest first</option>
             <option value="sqft:asc">Square footage · low to high</option>
             <option value="sqft:desc">Square footage · high to low</option>
+          </select>
+        </label>
+        <label class="sort-control">
+          <span>Times shown in</span>
+          <select id="timezone-select">
+            <option value="America/New_York">ET</option>
+            <option value="America/Los_Angeles">PT</option>
           </select>
         </label>
       </div>

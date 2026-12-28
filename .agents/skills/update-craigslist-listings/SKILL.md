@@ -13,7 +13,7 @@ upload endpoint. Paths below are relative to the repository root
 ## 1. Run the scraper
 
 The scraper is `resources/cl_apartments.py`. It writes
-`resources/apartments.csv` (27 columns, one row per listing, matched on
+`resources/apartments.csv` (28 columns, one row per listing, matched on
 Posting ID) and caches fetched pages in `resources/cl_cache/`.
 
 ```bash
@@ -85,7 +85,7 @@ matches the scraper's row count.
   (without touching the database) empty CSVs, duplicate posting IDs, unknown
   columns, malformed rows, and bodies over 25 MiB. Inspect the error body,
   fix `resources/apartments.csv` (never edit the scraper's column set), and
-  retry. Column order does not matter, but all 27 scraper columns must be
+  retry. Column order does not matter, but all 28 scraper columns must be
   present.
 - **Health check fails after startup**: check `docker-compose ps` and
   `docker-compose logs dashboard` / `docker-compose logs mysql`. The dashboard

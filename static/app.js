@@ -20,7 +20,8 @@
   const DETAIL_ORDER = [
     "Address", "Unit number", "Neighborhood", "Tier", "Neighborhood confidence",
     "Base rent", "Total monthly rent", "Extra fees", "Deposit",
-    "Availability date", "Date added", "Date posted", "Bedrooms", "Bathrooms",
+    "Availability date", "Date added", "Date posted", "Date updated", "Date Scraped",
+    "Bedrooms", "Bathrooms",
     "Sq ft", "Lease terms", "Laundry (in-unit / on-site / none)", "Pet policy",
     "Building amenities", "Posting ID", "New this run (Y/N)", "Possible repost",
     "Scam warning signs", "Missing info", "Notes",
@@ -30,6 +31,14 @@
     "New this run (Y/N)": "New this run",
     "Sq ft": "Square footage",
   };
+  // Timestamp-valued fields are displayed in the selected timezone (ET by
+  // default). Date-only values (legacy rows) show just the date.
+  const TIMESTAMP_FIELDS = new Set(["Date posted", "Date updated", "Date Scraped"]);
+  const TIMEZONES = {
+    "America/New_York": "ET",
+    "America/Los_Angeles": "PT",
+  };
+  const DEFAULT_TIMEZONE = "America/New_York";
   const WIDE_DETAILS = new Set([
     "Building amenities", "Possible repost", "Scam warning signs", "Missing info", "Notes",
   ]);
@@ -42,6 +51,7 @@
     loading: false,
     saving: false,
     lastModified: null,
+    timezone: DEFAULT_TIMEZONE,
   };
 
   const elements = {
@@ -66,6 +76,7 @@
     totalMin: document.getElementById("total-min-filter"),
     totalMax: document.getElementById("total-max-filter"),
     sort: document.getElementById("sort-select"),
+    timezone: document.getElementById("timezone-select"),
     selectionPanel: document.querySelector(".selection-panel"),
     selectionCount: document.getElementById("selection-count"),
     selectionHelp: document.getElementById("selection-help"),
@@ -151,6 +162,40 @@
     return validUtcDate(Number(match[1]), Number(match[2]), Number(match[3]));
   }
 
+  // Full ISO timestamps parse to their real instant; legacy date-only values
+  // fall back to UTC midnight of that date. Unparseable values return null.
+  function parseTimestamp(value) {
+    const raw = text(value);
+    if (!raw) return null;
+    if (!/^\d{4}-\d{2}-\d{2}T/.test(raw)) return parseIsoDate(raw);
+    const epoch = Date.parse(raw);
+    return Number.isNaN(epoch) ? null : epoch;
+  }
+
+  function loadTimezone() {
+    try {
+      const stored = window.localStorage.getItem("apartment-timezone");
+      if (stored && TIMEZONES[stored]) return stored;
+    } catch (_error) {
+      // Ignore unavailable storage (e.g. blocked cookies).
+    }
+    return DEFAULT_TIMEZONE;
+  }
+
+  // Format a UTC ISO timestamp (or legacy date-only value) in the selected
+  // timezone. Returns null when the value can't be parsed.
+  function formatTimestamp(value) {
+    const raw = text(value);
+    const epoch = parseTimestamp(raw);
+    if (epoch === null) return null;
+    const options = { month: "short", day: "numeric", year: "numeric", timeZone: state.timezone };
+    if (!/^\d{4}-\d{2}-\d{2}T/.test(raw)) {
+      return new Intl.DateTimeFormat("en-US", options).format(epoch);
+    }
+    const withTime = { ...options, hour: "numeric", minute: "2-digit" };
+    return `${new Intl.DateTimeFormat("en-US", withTime).format(epoch)} ${TIMEZONES[state.timezone]}`;
+  }
+
   function nearestMonthDay(month, day, reference) {
     const referenceYear = new Date(reference).getUTCFullYear();
     const candidates = [referenceYear - 1, referenceYear, referenceYear + 1]
@@ -224,6 +269,9 @@
       totalRent: numericValue(raw["Total monthly rent"]),
       sqft: numericValue(raw["Sq ft"]),
       dateAdded: parseIsoDate(raw["Date added"]),
+      datePosted: parseTimestamp(raw["Date posted"]),
+      dateUpdated: parseTimestamp(raw["Date updated"]),
+      dateScraped: parseTimestamp(raw["Date Scraped"]),
       availability: null,
       savedStatus,
       draftStatus: savedStatus,
@@ -482,9 +530,8 @@
     elements.emptyState.hidden = count !== 0;
     elements.tableFooter.hidden = count === 0;
     if (state.lastModified) {
-      const modified = new Date(state.lastModified);
-      elements.databaseUpdated.textContent = Number.isNaN(modified.getTime())
-        ? "" : `Database updated ${modified.toLocaleString()}`;
+      elements.databaseUpdated.textContent = formatTimestamp(state.lastModified) !== null
+        ? `Database updated ${formatTimestamp(state.lastModified)}` : "";
     } else {
       elements.databaseUpdated.textContent = "";
     }
@@ -677,7 +724,12 @@
       const term = document.createElement("dt");
       term.textContent = DETAIL_LABELS[key] || key;
       const description = document.createElement("dd");
-      description.textContent = text(listing.raw[key]) || "—";
+      let shown = text(listing.raw[key]) || "—";
+      if (TIMESTAMP_FIELDS.has(key)) {
+        const formatted = formatTimestamp(listing.raw[key]);
+        if (formatted !== null) shown = formatted;
+      }
+      description.textContent = shown;
       container.append(term, description);
       fragment.append(container);
     });
@@ -700,6 +752,15 @@
   });
   elements.filterForm.addEventListener("change", renderListings);
   elements.sort.addEventListener("change", renderListings);
+  elements.timezone.addEventListener("change", () => {
+    state.timezone = TIMEZONES[elements.timezone.value] ? elements.timezone.value : DEFAULT_TIMEZONE;
+    try {
+      window.localStorage.setItem("apartment-timezone", state.timezone);
+    } catch (_error) {
+      // Ignore unavailable storage.
+    }
+    renderAll();
+  });
   elements.reset.addEventListener("click", resetFilters);
   elements.emptyReset.addEventListener("click", resetFilters);
   elements.refresh.addEventListener("click", () => loadListings(true));
@@ -751,6 +812,8 @@
     event.returnValue = "";
   });
 
+  state.timezone = loadTimezone();
+  elements.timezone.value = state.timezone;
   updateStatusFilter();
   renderSelection();
   loadListings();
