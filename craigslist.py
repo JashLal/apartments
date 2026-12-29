@@ -879,6 +879,7 @@ class CraigslistService:
                       file=sys.stderr)
                 continue
 
+            date_posted = detail.get("date_posted") or l["date"] or "Not listed"
             newdata = {
                 "Title": detail.get("title") or l["title"],
                 "Address": detail.get("address", "Not listed"),
@@ -893,8 +894,11 @@ class CraigslistService:
                 "Total monthly rent": f"${price}" if price else "Not listed",
                 "Extra fees": detail.get("extra_fees", "Not listed"),
                 "Deposit": detail.get("deposit", "Not listed"),
-                "Date posted": detail.get("date_posted") or l["date"] or "Not listed",
-                "Date updated": detail.get("date_updated") or "Not listed",
+                "Date posted": date_posted,
+                # Craigslist only shows an "updated:" timestamp when the poster
+                # has edited the listing; otherwise default to the posted date
+                # (the date the post was added).
+                "Date updated": detail.get("date_updated") or date_posted,
                 "Availability date": detail.get("availability", "Not listed"),
                 "Lease terms": detail.get("lease_terms", "Not listed"),
                 "Laundry (in-unit / on-site / none)": detail.get("laundry", "Not listed"),
@@ -919,6 +923,10 @@ class CraigslistService:
                 row["Posting ID"] = pid
                 for col, val in newdata.items():
                     row[col] = str(val)
+                # No posted date from Craigslist either: default Date updated
+                # to the date the post was added to the dashboard.
+                if blankish(row.get("Date updated")):
+                    row["Date updated"] = row["Date added"]
                 if detail:
                     row["_detail_parsed"] = _utc_now_isoformat()
                 rows.append(row)

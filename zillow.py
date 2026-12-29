@@ -229,6 +229,9 @@ def parse_zillow_message(message):
         # the listing's "first seen" time, and it sorts/dedupes precisely.
         row["Date added"] = internal_date.isoformat()
         row["Date posted"] = row["Date added"]
+        # Zillow alerts carry no "last updated" time; default to the date
+        # the post was added (the alert's arrival instant).
+        row["Date updated"] = row["Date added"]
     return row
 
 
