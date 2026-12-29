@@ -11,7 +11,6 @@ from app import (
     DashboardHandler,
     DashboardServer,
     EmailService,
-    StatusTransitionError,
     UnknownListingsError,
 )
 from tests.test_zillow import REAL_BODY, FakeTransport, fake_message
@@ -69,15 +68,6 @@ class InMemoryStore:
         unknown = sorted(set(updates) - set(self.rows))
         if unknown:
             raise UnknownListingsError("Unknown posting ID(s): " + ", ".join(unknown))
-        locked = sorted(
-            key for key in updates
-            if self.rows[key]["Status"] not in {"pending", "interested", "uninterested"}
-        )
-        if locked:
-            raise StatusTransitionError(
-                "Status must be pending, interested, or uninterested to change interest: " +
-                ", ".join(locked)
-            )
         for posting_id, status in updates.items():
             self.rows[posting_id]["Status"] = status
 
@@ -319,13 +309,20 @@ class RequestValidationTests(unittest.TestCase):
         self.assertEqual(validated[0]["status"], "interested")
         self.assertEqual(validated[1]["status"], "uninterested")
 
+    def test_request_validation_accepts_every_workflow_status(self):
+        for status in ("pending", "interested", "in progress", "unavailable", "uninterested"):
+            with self.subTest(status=status):
+                validated = DashboardHandler._validate_changes(
+                    {"changes": [{"postingId": "1001", "status": status}]}
+                )
+                self.assertEqual(validated[0]["status"], status)
+
     def test_request_validation_rejects_ambiguous_or_invalid_changes(self):
         invalid_payloads = [
             {},
             {"changes": []},
             {"changes": [{"postingId": "1001", "interested": "yes"}]},
-            {"changes": [{"postingId": "1001", "status": "pending"}]},
-            {"changes": [{"postingId": "1001", "status": "unavailable"}]},
+            {"changes": [{"postingId": "1001", "status": "archived"}]},
             {"changes": [{"postingId": "1001", "status": "interested", "interested": True}]},
             {"changes": [{"postingId": "", "status": "interested"}]},
             {"changes": [
@@ -495,18 +492,22 @@ class DashboardApiTests(AuthenticatedTestCase):
         self.assertEqual(saved["listings"][1]["Status"], "interested")
         self.assertEqual(saved["interestedIds"], ["2002"])
 
-    def test_status_cannot_change_in_progress_or_unavailable(self):
+    def test_status_can_change_in_progress_or_unavailable(self):
         for locked_status in ("in progress", "unavailable"):
             with self.subTest(status=locked_status):
                 self.store.rows["2002"]["Status"] = locked_status
-                with self.assertRaises(HTTPError) as context:
-                    self.opener.open(self.status_request("2002", "interested"))
-                self.assertEqual(context.exception.code, 409)
-                self.assertIn(
-                    "pending, interested, or uninterested",
-                    context.exception.read().decode(),
-                )
-                self.assertEqual(self.store.rows["2002"]["Status"], locked_status)
+                with self.opener.open(self.status_request("2002", "interested")) as response:
+                    saved = json.load(response)
+                self.assertEqual(saved["listings"][1]["Status"], "interested")
+                self.assertEqual(self.store.rows["2002"]["Status"], "interested")
+
+    def test_status_can_set_every_workflow_status(self):
+        for status in ("pending", "in progress", "unavailable"):
+            with self.subTest(status=status):
+                with self.opener.open(self.status_request("2001", status)) as response:
+                    saved = json.load(response)
+                self.assertEqual(saved["listings"][0]["Status"], status)
+                self.store.rows["2001"]["Status"] = "pending"
 
     def test_legacy_interested_endpoint_maps_to_status(self):
         body = json.dumps({"changes": [{"postingId": "2001", "interested": False}]}).encode()

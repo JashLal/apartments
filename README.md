@@ -166,8 +166,8 @@ on demand for testing (log in first).
   `POST /api/zillow/sync`.
 - Sort by date added, availability date, or square footage, in either direction.
 - Filter by one or more workflow statuses, source (Craigslist or Zillow), tier, neighborhood, base rent, and total monthly rent. A text search is also included.
-- Color-coded status pills; Interested/Uninterested decisions while a listing is pending, interested, or uninterested; in-progress and unavailable listings lock the dropdown.
-- Draft decisions for multiple listings, then **Submit decisions** to save them in one MySQL transaction.
+- Per-listing status dropdowns with every workflow status (Pending, Interested, In progress, Unavailable, Uninterested), color-coded to match.
+- Draft decisions for multiple listings, then **Submit decisions** to save them in one MySQL transaction. Filter selections persist in a cookie across visits.
 - **Gmail outreach** (optional, `docs/email-gmail.md`): quick-send landlord
   emails from a confirmation dialog on each listing row (recipient, Cc, and
   body are pre-filled and editable), and matched replies appear in the

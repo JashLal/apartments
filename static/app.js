@@ -1,8 +1,8 @@
 (() => {
   "use strict";
 
-  const FORM_STATUSES = new Set(["interested", "uninterested"]);
-  const DECISION_STATUSES = new Set(["pending", "interested", "uninterested"]);
+  const STATUS_OPTIONS = ["pending", "interested", "in progress", "unavailable", "uninterested"];
+  const ALL_STATUSES = new Set(STATUS_OPTIONS);
   const STATUS_LABELS = {
     pending: "Pending",
     interested: "Interested",
@@ -47,6 +47,9 @@
   // Quick-send confirmation defaults (editable in the dialog before sending).
   const DEFAULT_OUTREACH_CC = "nguyen.jenie@gmail.com";
   const DEFAULT_OUTREACH_BODY = "intentionally left empty";
+  // Filter selections persist in a cookie so a refresh keeps your view.
+  const FILTER_COOKIE_NAME = "apartment-filters";
+  const FILTER_COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
   const WIDE_DETAILS = new Set([
     "Building amenities", "Possible repost", "Scam warning signs", "Missing info", "Notes",
   ]);
@@ -69,6 +72,7 @@
     quickSendReplyTo: null,
     quickSendSending: false,
     authenticated: false,
+    savedFilters: null,
   };
 
   const elements = {
@@ -370,6 +374,7 @@
     });
     replaceOptions(elements.tierFilter, tiers, "All tiers");
     replaceOptions(elements.neighborhoodFilter, neighborhoods, "All neighborhoods");
+    applySavedSelectFilters();
   }
 
   function replaceOptions(select, values, allLabel) {
@@ -536,23 +541,18 @@
   }
 
   function configureStatusSelect(select, listing) {
-    const canChangeStatus = DECISION_STATUSES.has(listing.savedStatus);
-    const canEdit = canChangeStatus && listing.selectable && !state.saving;
-    const draft = FORM_STATUSES.has(listing.draftStatus) ? listing.draftStatus : "";
-    const displayedStatus = draft || listing.savedStatus;
-    const placeholder = select.querySelector('option[value=""]');
-    placeholder.textContent = listing.savedStatus === "pending" ? "Choose…" : statusLabel(listing.savedStatus);
-    select.value = displayedStatus === "pending" ? "" : displayedStatus;
-    styleStatus(select, displayedStatus, "status-select");
+    const canEdit = listing.selectable && !state.saving;
+    select.value = listing.draftStatus;
+    styleStatus(select, listing.draftStatus, "status-select");
     select.disabled = !canEdit;
 
     const wrapper = select.closest(".status-select-wrapper");
-    if (!canChangeStatus) {
-      wrapper.title = "Status must be pending, interested, or uninterested to change interest.";
-      select.setAttribute("aria-label", `Interest decision for ${listing.title}. Current status is locked.`);
+    if (!listing.selectable) {
+      wrapper.title = "This listing has no posting ID, so its status can't be saved.";
+      select.setAttribute("aria-label", `Status for ${listing.title} is locked.`);
     } else {
-      wrapper.title = state.saving ? "Saving status decisions…" : "Choose Interested or Uninterested";
-      select.setAttribute("aria-label", `Interest decision for ${listing.title}`);
+      wrapper.title = state.saving ? "Saving status decisions…" : "Choose a status";
+      select.setAttribute("aria-label", `Status for ${listing.title}`);
     }
   }
 
@@ -564,7 +564,6 @@
     row.classList.toggle("has-pending", listing.draftStatus !== listing.savedStatus);
 
     configureStatusSelect(fragment.querySelector('[data-action="status"]'), listing);
-    setStatusBadge(fragment.querySelector('[data-cell="status"] .status-pill'), listing.savedStatus);
 
     const titleButton = fragment.querySelector('[data-action="details"]');
     titleButton.textContent = listing.title;
@@ -670,8 +669,7 @@
     return state.listings
       .filter((listing) => (
         listing.selectable
-        && DECISION_STATUSES.has(listing.savedStatus)
-        && FORM_STATUSES.has(listing.draftStatus)
+        && ALL_STATUSES.has(listing.draftStatus)
         && listing.savedStatus !== listing.draftStatus
       ))
       .map((listing) => ({ postingId: listing.id, status: listing.draftStatus }));
@@ -693,7 +691,7 @@
     } else if (interestedCount) {
       elements.selectionHelp.textContent = "Your status decisions are saved in MySQL.";
     } else {
-      elements.selectionHelp.textContent = "Choose Interested or Uninterested for pending or previously decided listings.";
+      elements.selectionHelp.textContent = "Pick a status for each listing, then submit your decisions.";
     }
 
     elements.submit.disabled = state.saving || !pending.length;
@@ -712,8 +710,10 @@
   function updateDraft(postingId, status) {
     if (state.saving) return;
     const listing = state.listings.find((item) => item.id === postingId);
-    if (!listing || !listing.selectable || !DECISION_STATUSES.has(listing.savedStatus)) return;
-    listing.draftStatus = FORM_STATUSES.has(status) ? status : "pending";
+    if (!listing || !listing.selectable) return;
+    const normalized = normalizeStatus(status);
+    if (!ALL_STATUSES.has(normalized)) return;
+    listing.draftStatus = normalized;
     renderAll();
   }
 
@@ -721,7 +721,98 @@
     elements.filterForm.reset();
     updateStatusFilter();
     updateSourceFilter();
+    clearFilterCookie();
     renderListings();
+  }
+
+  // -- filter persistence (cookies) ---------------------------------------
+
+  function readCookie(name) {
+    const prefix = `${name}=`;
+    const parts = document.cookie ? document.cookie.split(";") : [];
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (!trimmed.startsWith(prefix)) continue;
+      try {
+        return JSON.parse(decodeURIComponent(trimmed.slice(prefix.length)));
+      } catch (_error) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function writeCookie(name, value) {
+    document.cookie = (
+      `${name}=${encodeURIComponent(JSON.stringify(value))}`
+      + `; path=/; max-age=${FILTER_COOKIE_MAX_AGE}; samesite=lax`
+    );
+  }
+
+  function clearFilterCookie() {
+    document.cookie = `${FILTER_COOKIE_NAME}=; path=/; max-age=0; samesite=lax`;
+  }
+
+  function saveFilters() {
+    const statuses = [...elements.statusFilter.querySelectorAll('input[name="status-filter"]:checked')]
+      .map((input) => input.value);
+    const sources = [...elements.sourceFilter.querySelectorAll('input[name="source-filter"]:checked')]
+      .map((input) => input.value);
+    writeCookie(FILTER_COOKIE_NAME, {
+      query: elements.search.value,
+      statuses,
+      sources,
+      tier: elements.tierFilter.value,
+      neighborhood: elements.neighborhoodFilter.value,
+      baseMin: elements.baseMin.value,
+      baseMax: elements.baseMax.value,
+      totalMin: elements.totalMin.value,
+      totalMax: elements.totalMax.value,
+      sort: elements.sort.value,
+    });
+  }
+
+  function setCheckboxFilter(container, name, savedValues) {
+    const inputs = [...container.querySelectorAll(`input[name="${name}"]`)];
+    const chosen = new Set((savedValues || []).filter((value) => (
+      inputs.some((input) => input.value === value && input.value !== "all")
+    )));
+    inputs.forEach((input) => {
+      input.checked = chosen.size ? chosen.has(input.value) : input.value === "all";
+    });
+  }
+
+  // Restore filter selections saved in the cookie. Tier and neighborhood
+  // wait for their options to be built from the listings (see
+  // populateFilterOptions); everything else applies immediately.
+  function restoreFilters() {
+    const saved = readCookie(FILTER_COOKIE_NAME);
+    if (!saved || typeof saved !== "object") return;
+    state.savedFilters = saved;
+
+    if (typeof saved.query === "string") elements.search.value = saved.query;
+    setCheckboxFilter(elements.statusFilter, "status-filter", saved.statuses);
+    setCheckboxFilter(elements.sourceFilter, "source-filter", saved.sources);
+    ["baseMin", "baseMax", "totalMin", "totalMax"].forEach((key) => {
+      if (typeof saved[key] === "string") {
+        const input = { baseMin: elements.baseMin, baseMax: elements.baseMax,
+          totalMin: elements.totalMin, totalMax: elements.totalMax }[key];
+        input.value = saved[key];
+      }
+    });
+    const sortOption = [...elements.sort.options].find((option) => option.value === saved.sort);
+    if (sortOption) elements.sort.value = saved.sort;
+  }
+
+  function applySavedSelectFilters() {
+    const saved = state.savedFilters;
+    if (!saved) return;
+    [[elements.tierFilter, saved.tier], [elements.neighborhoodFilter, saved.neighborhood]]
+      .forEach(([select, value]) => {
+        if (typeof value !== "string" || value === "all") return;
+        if ([...select.options].some((option) => option.value === value)) select.value = value;
+      });
+    state.savedFilters = null;
   }
 
   // -- authentication ----------------------------------------------------
@@ -1189,10 +1280,17 @@
   elements.filterForm.addEventListener("input", (event) => {
     if (event.target.name === "status-filter") updateStatusFilter(event.target);
     if (event.target.name === "source-filter") updateSourceFilter(event.target);
+    saveFilters();
     renderListings();
   });
-  elements.filterForm.addEventListener("change", renderListings);
-  elements.sort.addEventListener("change", renderListings);
+  elements.filterForm.addEventListener("change", () => {
+    saveFilters();
+    renderListings();
+  });
+  elements.sort.addEventListener("change", () => {
+    saveFilters();
+    renderListings();
+  });
   elements.timezone.addEventListener("change", () => {
     state.timezone = TIMEZONES[elements.timezone.value] ? elements.timezone.value : DEFAULT_TIMEZONE;
     try {
@@ -1298,6 +1396,7 @@
 
   state.timezone = loadTimezone();
   elements.timezone.value = state.timezone;
+  restoreFilters();
   updateStatusFilter();
   updateSourceFilter();
   renderSelection();

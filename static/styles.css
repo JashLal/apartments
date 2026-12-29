@@ -576,16 +576,15 @@ td:last-child {
   padding-right: 20px;
 }
 
-th:nth-child(1) { width: 142px; }
-th:nth-child(2) { width: 112px; }
-th:nth-child(3) { width: 24%; }
-th:nth-child(4) { width: 13%; }
-th:nth-child(5) { width: 86px; }
-th:nth-child(6) { width: 102px; }
-th:nth-child(7) { width: 125px; }
-th:nth-child(8) { width: 13%; }
-th:nth-child(9) { width: 82px; }
-th:nth-child(10) { width: 50px; }
+th:nth-child(1) { width: 150px; }
+th:nth-child(2) { width: 30%; }
+th:nth-child(3) { width: 13%; }
+th:nth-child(4) { width: 86px; }
+th:nth-child(5) { width: 102px; }
+th:nth-child(6) { width: 125px; }
+th:nth-child(7) { width: 13%; }
+th:nth-child(8) { width: 82px; }
+th:nth-child(9) { width: 50px; }
 
 tbody tr {
   position: relative;
@@ -623,7 +622,6 @@ td {
   vertical-align: middle;
 }
 
-.interest-column,
 .link-column {
   text-align: center;
 }
@@ -662,9 +660,24 @@ td {
   opacity: 0.78;
 }
 
+.status-select option[value="pending"] {
+  background: #e5e7eb;
+  color: #4b5563;
+}
+
 .status-select option[value="interested"] {
   background: #dcfce7;
   color: #166534;
+}
+
+.status-select option[value="in progress"] {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.status-select option[value="unavailable"] {
+  background: #fee2e2;
+  color: #991b1b;
 }
 
 .status-select option[value="uninterested"] {
@@ -1070,13 +1083,13 @@ body.dialog-open {
   font-size: 10px;
 }
 
-.dialog-interest-label {
+.dialog-status-label {
   display: inline-flex;
   align-items: center;
   cursor: default;
 }
 
-.dialog-interest-label .status-select {
+.dialog-status-label .status-select {
   width: 142px;
   height: 38px;
 }

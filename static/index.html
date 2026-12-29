@@ -49,7 +49,7 @@
         </div>
         <div>
           <h2 id="selection-heading"><span id="selection-count">0 interested</span></h2>
-          <p id="selection-help">Choose Interested or Uninterested for pending or previously decided listings.</p>
+          <p id="selection-help">Pick a status for each listing, then submit your decisions.</p>
         </div>
       </div>
       <div class="selection-actions">
@@ -175,11 +175,10 @@
 
       <div class="table-shell" id="table-shell" hidden>
         <table>
-          <caption class="sr-only">Apartment listings. Pending, interested, and uninterested listings have an interest dropdown. Choose a decision, then use Submit decisions. Use the Quick send button to send an outreach email; the Outreach column links to the email thread once one has been sent.</caption>
+          <caption class="sr-only">Apartment listings. Use each row's Status dropdown to choose a status, then use Submit decisions. Use the Quick send button to send an outreach email; the Outreach column links to the email thread once one has been sent.</caption>
           <thead>
             <tr>
-              <th class="interest-column" scope="col">Interested</th>
-              <th scope="col">Status</th>
+              <th class="status-column" scope="col">Status</th>
               <th scope="col">Apartment</th>
               <th scope="col">Neighborhood</th>
               <th scope="col">Layout</th>
@@ -227,12 +226,14 @@
       </div>
       <div class="dialog-price-row">
         <div><strong id="dialog-price"></strong><span id="dialog-price-caption">total monthly rent</span></div>
-        <label class="dialog-interest-label">
-          <span class="sr-only">Interest decision</span>
+        <label class="dialog-status-label">
+          <span class="sr-only">Status</span>
           <span class="status-select-wrapper">
             <select class="status-select status-pending" id="dialog-status">
-              <option value="">Choose…</option>
+              <option value="pending">Pending</option>
               <option value="interested">Interested</option>
+              <option value="in progress">In progress</option>
+              <option value="unavailable">Unavailable</option>
               <option value="uninterested">Uninterested</option>
             </select>
           </span>
@@ -252,16 +253,17 @@
 
   <template id="listing-row-template">
     <tr>
-      <td class="interest-column">
+      <td class="status-column">
         <span class="status-select-wrapper">
           <select class="status-select status-pending" data-action="status">
-            <option value="">Choose…</option>
+            <option value="pending">Pending</option>
             <option value="interested">Interested</option>
+            <option value="in progress">In progress</option>
+            <option value="unavailable">Unavailable</option>
             <option value="uninterested">Uninterested</option>
           </select>
         </span>
       </td>
-      <td data-cell="status"><span class="status-pill status-pending">Pending</span></td>
       <td class="apartment-cell"><button class="title-button" type="button" data-action="details"></button></td>
       <td data-cell="neighborhood"></td>
       <td class="layout-cell" data-cell="layout"></td>

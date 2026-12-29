@@ -31,8 +31,10 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 MAX_REQUEST_BYTES = 1024 * 1024
 INTERESTED_VALUES = {"1", "checked", "interested", "true", "x", "y", "yes"}
-FORM_STATUSES = {"interested", "uninterested"}
-DECISION_STATUSES = FORM_STATUSES | {"pending"}
+# Every status the dashboard's status dropdown can set.
+ALL_STATUSES = {"pending", "interested", "in progress", "unavailable", "uninterested"}
+# Statuses a listing must be in for outreach to move it to "in progress".
+DECISION_STATUSES = {"pending", "interested", "uninterested"}
 
 # The CSV names remain the public API names used by the frontend. MySQL columns
 # use explicit, stable identifiers; all values remain text so imports are lossless.
@@ -166,10 +168,6 @@ def chunks(values, size=500):
 
 
 class UnknownListingsError(ValueError):
-    pass
-
-
-class StatusTransitionError(ValueError):
     pass
 
 
@@ -466,7 +464,7 @@ class ApartmentStore(AuthStoreMixin):
         return rows
 
     def update_status(self, changes):
-        """Set interest while a listing is pending, interested, or uninterested."""
+        """Set the status of any listing to any workflow status."""
         updates = {change["postingId"]: change["status"] for change in changes}
         if not updates:
             return
@@ -478,24 +476,15 @@ class ApartmentStore(AuthStoreMixin):
                 connection.begin()
                 with connection.cursor() as cursor:
                     cursor.execute(
-                        "SELECT `posting_id`, `status` FROM listings "
+                        "SELECT `posting_id` FROM listings "
                         "WHERE `posting_id` IN (" + placeholders + ") FOR UPDATE",
                         posting_ids,
                     )
-                    rows = {row["posting_id"]: row for row in cursor.fetchall()}
-                    unknown_ids = sorted(set(posting_ids) - set(rows))
+                    known_ids = {row["posting_id"] for row in cursor.fetchall()}
+                    unknown_ids = sorted(set(posting_ids) - known_ids)
                     if unknown_ids:
                         raise UnknownListingsError(
                             "Unknown posting ID(s): " + ", ".join(unknown_ids)
-                        )
-                    locked = sorted(
-                        posting_id for posting_id in posting_ids
-                        if normalize_status(rows[posting_id]["status"]) not in DECISION_STATUSES
-                    )
-                    if locked:
-                        raise StatusTransitionError(
-                            "Status must be pending, interested, or uninterested to change interest: " +
-                            ", ".join(locked)
                         )
 
                     cursor.executemany(
@@ -1017,7 +1006,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             response = self.server.store.snapshot()
             response.update({"ok": True, "updated": len(changes)})
             self._send_json(200, response)
-        except (UnknownListingsError, StatusTransitionError) as error:
+        except UnknownListingsError as error:
             self._send_error_json(409, str(error) + " Refresh the listings and try again.")
         except (ValueError, TypeError, json.JSONDecodeError) as error:
             self._send_error_json(400, "Invalid request: " + str(error))
@@ -1131,8 +1120,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 target_status = "interested" if change["interested"] else "uninterested"
             else:
                 target_status = change["status"]
-                if not isinstance(target_status, str) or target_status.strip().lower() not in FORM_STATUSES:
-                    raise ValueError("Status must be interested or uninterested.")
+                if not isinstance(target_status, str) or target_status.strip().lower() not in ALL_STATUSES:
+                    raise ValueError(
+                        "Status must be one of: " + ", ".join(sorted(ALL_STATUSES)) + "."
+                    )
                 target_status = target_status.strip().lower()
             if posting_id in seen:
                 raise ValueError("Duplicate postingId: " + posting_id)
