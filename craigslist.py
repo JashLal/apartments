@@ -854,7 +854,7 @@ class CraigslistService:
                     by_pid[pid]["_detail_parsed"] = _utc_now_isoformat()
             else:
                 row = {c: "" for c in COLUMNS}
-                row["Date added"] = datetime.now().strftime("%Y-%m-%d")
+                row["Date added"] = _utc_now_isoformat()
                 row["New this run (Y/N)"] = "Y"
                 row["Posting ID"] = pid
                 for col, val in newdata.items():
@@ -928,7 +928,7 @@ def blankish(v):
     return v is None or str(v).strip() in ("", "Not listed")
 
 
-DATE_COLUMNS = {"Date posted", "Date updated"}
+DATE_COLUMNS = {"Date added", "Date posted", "Date updated"}
 DATE_ONLY_RE = re.compile(r"\d{4}-\d{2}-\d{2}$")
 
 
@@ -938,9 +938,10 @@ def is_full_timestamp(v):
 
 def fill_blanks(old, new):
     """Fill blank/'Not listed' cells of old row from new data. Never overwrites,
-    with one deliberate exception: a legacy date-only Date posted/Date updated
-    value is upgraded to the full UTC timestamp for the same listing. Full
-    timestamps are never re-upgraded, so this converges after one pass."""
+    with one deliberate exception: a legacy date-only Date added/Date
+    posted/Date updated value is upgraded to the full UTC timestamp for the
+    same listing. Full timestamps are never re-upgraded, so this converges
+    after one pass."""
     changed = []
     for col, val in new.items():
         if col in PROTECTED or col in COMPUTED or col.startswith("_"):

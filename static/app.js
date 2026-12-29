@@ -38,7 +38,7 @@
   };
   // Timestamp-valued fields are displayed in the selected timezone (ET by
   // default). Date-only values (legacy rows) show just the date.
-  const TIMESTAMP_FIELDS = new Set(["Date posted", "Date updated", "Date Scraped"]);
+  const TIMESTAMP_FIELDS = new Set(["Date added", "Date posted", "Date updated", "Date Scraped"]);
   const TIMEZONES = {
     "America/New_York": "ET",
     "America/Los_Angeles": "PT",
@@ -327,10 +327,9 @@
       baseRent: numericValue(raw["Base rent"]),
       totalRent: numericValue(raw["Total monthly rent"]),
       sqft: numericValue(raw["Sq ft"]),
-      dateAdded: parseIsoDate(raw["Date added"]),
+      dateAdded: parseTimestamp(raw["Date added"]),
       datePosted: parseTimestamp(raw["Date posted"]),
       dateUpdated: parseTimestamp(raw["Date updated"]),
-      dateScraped: parseTimestamp(raw["Date Scraped"]),
       availability: null,
       source: normalizeSource(raw.Source),
       savedStatus,

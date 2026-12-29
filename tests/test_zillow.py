@@ -198,8 +198,8 @@ class MessageTests(unittest.TestCase):
     def test_parse_message_adds_dates(self):
         message = fake_message(REAL_BODY)
         row = parse_zillow_message(message)
-        self.assertEqual(row["Date added"], "2026-12-28")
-        self.assertEqual(row["Date posted"], "2026-12-28")
+        self.assertEqual(row["Date added"], "2026-12-28T13:25:16+00:00")
+        self.assertEqual(row["Date posted"], "2026-12-28T13:25:16+00:00")
 
     def test_parse_message_without_internal_date(self):
         message = fake_message(REAL_BODY, internal_date="")

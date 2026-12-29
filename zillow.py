@@ -225,7 +225,9 @@ def parse_zillow_message(message):
         return None
     internal_date = parse_internal_date(message)
     if internal_date is not None:
-        row["Date added"] = internal_date.date().isoformat()
+        # Full UTC timestamp (not date-only): the email's arrival instant is
+        # the listing's "first seen" time, and it sorts/dedupes precisely.
+        row["Date added"] = internal_date.isoformat()
         row["Date posted"] = row["Date added"]
     return row
 
