@@ -103,8 +103,6 @@
     selectionPanel: document.querySelector(".selection-panel"),
     selectionCount: document.getElementById("selection-count"),
     selectionHelp: document.getElementById("selection-help"),
-    submit: document.getElementById("submit-button"),
-    discard: document.getElementById("discard-button"),
     refresh: document.getElementById("refresh-button"),
     reset: document.getElementById("reset-button"),
     emptyReset: document.getElementById("empty-reset-button"),
@@ -120,7 +118,6 @@
     dialogDetails: document.getElementById("dialog-details"),
     dialogLink: document.getElementById("dialog-link"),
     dialogLinkLabel: document.getElementById("dialog-link-label"),
-    dialogSubmit: document.getElementById("dialog-submit"),
     quickSendDialog: document.getElementById("quick-send-dialog"),
     quickSendClose: document.getElementById("quick-send-close"),
     quickSendTitle: document.getElementById("quick-send-title"),
@@ -341,7 +338,14 @@
     if (!payload || !Array.isArray(payload.listings)) {
       throw new Error("The server returned an invalid listings response.");
     }
+    const pendingDrafts = new Map(state.listings
+      .filter((listing) => listing.selectable && listing.draftStatus !== listing.savedStatus)
+      .map((listing) => [listing.id, listing.draftStatus]));
     state.listings = payload.listings.map(normalizeListing);
+    state.listings.forEach((listing) => {
+      const draft = pendingDrafts.get(listing.id);
+      if (draft !== undefined && draft !== listing.savedStatus) listing.draftStatus = draft;
+    });
     const addedDates = state.listings
       .map((listing) => listing.dateAdded)
       .filter((value) => value !== null);
@@ -674,30 +678,15 @@
       .map((listing) => ({ postingId: listing.id, status: listing.draftStatus }));
   }
 
-  function plural(count, singular, pluralForm = `${singular}s`) {
-    return count === 1 ? singular : pluralForm;
-  }
-
   function renderSelection() {
-    const pending = pendingChanges();
     const interestedCount = state.listings.filter((listing) => listing.savedStatus === "interested").length;
     elements.selectionCount.textContent = `${interestedCount} interested`;
-    elements.selectionPanel.classList.toggle("has-pending", pending.length > 0);
+    elements.selectionPanel.classList.toggle("has-pending", state.saving);
     if (state.saving) {
-      elements.selectionHelp.textContent = "Saving your status decisions to MySQL…";
-    } else if (pending.length) {
-      elements.selectionHelp.textContent = `${pending.length} unsaved ${plural(pending.length, "decision")} · ${interestedCount} currently interested`;
-    } else if (interestedCount) {
-      elements.selectionHelp.textContent = "Your status decisions are saved in MySQL.";
+      elements.selectionHelp.textContent = "Saving your status change to MySQL…";
     } else {
-      elements.selectionHelp.textContent = "Pick a status for each listing, then submit your decisions.";
+      elements.selectionHelp.textContent = "Status changes save to MySQL automatically.";
     }
-
-    elements.submit.disabled = state.saving || !pending.length;
-    elements.submit.querySelector("span").textContent = state.saving ? "Saving…" : "Submit decisions";
-    elements.discard.disabled = state.saving || !pending.length;
-    elements.dialogSubmit.disabled = state.saving || !pending.length;
-    elements.dialogSubmit.textContent = state.saving ? "Saving…" : "Submit decisions";
   }
 
   function renderAll() {
@@ -707,13 +696,14 @@
   }
 
   function updateDraft(postingId, status) {
-    if (state.saving) return;
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing || !listing.selectable) return;
     const normalized = normalizeStatus(status);
     if (!ALL_STATUSES.has(normalized)) return;
+    if (listing.draftStatus === normalized) return;
     listing.draftStatus = normalized;
     renderAll();
+    saveStatusChanges();
   }
 
   function resetFilters() {
@@ -892,12 +882,8 @@
     return payload;
   }
 
-  async function loadListings(confirmDiscard = false) {
+  async function loadListings() {
     if (state.loading || state.saving) return;
-    if (
-      confirmDiscard && pendingChanges().length
-      && !window.confirm("Refresh from MySQL and discard your unsaved status decisions?")
-    ) return;
 
     state.loading = true;
     elements.refresh.classList.add("is-loading");
@@ -932,32 +918,37 @@
     }
   }
 
-  async function saveDecisions() {
-    const changes = pendingChanges();
-    if (!changes.length || state.saving) return;
+  async function saveStatusChanges() {
+    if (state.saving) return; // The in-flight save picks up any new drafts when it loops.
     state.saving = true;
     renderAll();
-    let successMessage = "";
     let errorMessage = "";
 
     try {
-      const payload = await requestJson("/api/status", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ changes }),
-      });
-      applyData(payload);
-      successMessage = `${changes.length} ${plural(changes.length, "decision")} saved to MySQL.`;
-    } catch (error) {
-      if (error instanceof UnauthorizedError) return;
-      errorMessage = error.message;
+      while (true) {
+        const changes = pendingChanges();
+        if (!changes.length) break;
+        try {
+          const payload = await requestJson("/api/status", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ changes }),
+          });
+          applyData(payload);
+          showToast("Status saved to MySQL.");
+        } catch (error) {
+          if (error instanceof UnauthorizedError) return;
+          errorMessage = error.message;
+          state.listings.forEach((listing) => { listing.draftStatus = listing.savedStatus; });
+          break;
+        }
+      }
     } finally {
       state.saving = false;
       renderAll();
     }
 
-    if (successMessage) showToast(successMessage);
-    if (errorMessage) showToast(`Couldn’t save decisions: ${errorMessage}`, true);
+    if (errorMessage) showToast(`Couldn’t save status change: ${errorMessage}`, true);
   }
 
   function showToast(message, isError = false) {
@@ -1301,14 +1292,8 @@
   });
   elements.reset.addEventListener("click", resetFilters);
   elements.emptyReset.addEventListener("click", resetFilters);
-  elements.refresh.addEventListener("click", () => loadListings(true));
+  elements.refresh.addEventListener("click", () => loadListings());
   elements.retry.addEventListener("click", () => loadListings());
-  elements.submit.addEventListener("click", saveDecisions);
-  elements.dialogSubmit.addEventListener("click", saveDecisions);
-  elements.discard.addEventListener("click", () => {
-    state.listings.forEach((listing) => { listing.draftStatus = listing.savedStatus; });
-    renderAll();
-  });
 
   elements.body.addEventListener("change", (event) => {
     const select = event.target.closest('select[data-action="status"]');
@@ -1386,12 +1371,6 @@
 
   elements.loginForm.addEventListener("submit", submitLogin);
   elements.logoutButton.addEventListener("click", () => { logout(); });
-
-  window.addEventListener("beforeunload", (event) => {
-    if (!pendingChanges().length) return;
-    event.preventDefault();
-    event.returnValue = "";
-  });
 
   state.timezone = loadTimezone();
   elements.timezone.value = state.timezone;

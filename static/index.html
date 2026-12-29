@@ -49,15 +49,8 @@
         </div>
         <div>
           <h2 id="selection-heading"><span id="selection-count">0 interested</span></h2>
-          <p id="selection-help">Pick a status for each listing, then submit your decisions.</p>
+          <p id="selection-help">Status changes save to MySQL automatically.</p>
         </div>
-      </div>
-      <div class="selection-actions">
-        <button class="button button-quiet" id="discard-button" type="button" disabled>Discard changes</button>
-        <button class="button button-primary" id="submit-button" type="button" disabled>
-          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m5 12 4 4L19 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>Submit decisions</span>
-        </button>
       </div>
     </section>
 
@@ -173,7 +166,7 @@
 
       <div class="table-shell" id="table-shell" hidden>
         <table>
-          <caption class="sr-only">Apartment listings. Use each row's Status dropdown to choose a status, then use Submit decisions. Use the Quick send button to send an outreach email; the Outreach column links to the email thread once one has been sent.</caption>
+          <caption class="sr-only">Apartment listings. Use each row's Status dropdown to update its status; changes save automatically. Use the Quick send button to send an outreach email; the Outreach column links to the email thread once one has been sent.</caption>
           <thead>
             <tr>
               <th class="status-column" scope="col">Status</th>
@@ -244,7 +237,6 @@
           <span id="dialog-link-label">Open listing</span>
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M14 5h5v5m0-5-9 9M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </a>
-        <button class="button button-primary" id="dialog-submit" type="button" disabled>Submit decisions</button>
       </div>
     </div>
   </dialog>
