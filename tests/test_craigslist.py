@@ -116,6 +116,56 @@ class CraigslistServiceTests(unittest.TestCase):
         for pid in ("7770001111", "7770002222"):
             self.assertIn("same address/unit/rent", self.store.rows[pid]["Possible repost"])
 
+    def test_removed_listing_marked_unavailable(self):
+        self.store.rows["7770009999"] = listing(
+            "7770009999", Title="Gone from Craigslist", Status="pending"
+        )
+        result = self.service.sync()
+        # Absent from this run's search results -> unavailable...
+        self.assertEqual(self.store.rows["7770009999"]["Status"], "unavailable")
+        self.assertEqual(result["markedUnavailable"], 1)
+        # ...while the listing still in the results keeps its status.
+        self.assertEqual(self.store.rows["7770001111"]["Status"], "pending")
+        self.assertEqual(self.service.status_payload()["lastMarkedUnavailable"], 1)
+
+    def test_removed_listing_keeps_uninterested_decision(self):
+        self.store.rows["7770009999"] = listing(
+            "7770009999", Status="uninterested"
+        )
+        result = self.service.sync()
+        self.assertEqual(self.store.rows["7770009999"]["Status"], "uninterested")
+        self.assertEqual(result["markedUnavailable"], 0)
+
+    def test_removed_listing_already_unavailable_is_noop(self):
+        self.store.rows["7770009999"] = listing(
+            "7770009999", Status="unavailable"
+        )
+        result = self.service.sync()
+        self.assertEqual(self.store.rows["7770009999"]["Status"], "unavailable")
+        self.assertEqual(result["markedUnavailable"], 0)
+
+    def test_zillow_listing_not_marked_unavailable(self):
+        self.store.rows["Z-1"] = listing(
+            "Z-1", Source="zillow", Status="pending"
+        )
+        result = self.service.sync()
+        self.assertEqual(self.store.rows["Z-1"]["Status"], "pending")
+        self.assertEqual(result["markedUnavailable"], 0)
+
+    def test_criteria_skipped_listing_not_marked_unavailable(self):
+        # The listing is still live on Craigslist (it appears in the search
+        # results) but now fails the price re-check — skipping it must not
+        # mark it unavailable.
+        self.store.rows["7770001111"] = listing(
+            "7770001111", Status="pending", _detail_parsed="2026-01-01T00:00:00+00:00"
+        )
+        pricey = search_item()
+        pricey["price"] = 5000
+        self.search_items = [pricey]
+        result = self.service.sync()
+        self.assertEqual(result["markedUnavailable"], 0)
+        self.assertEqual(self.store.rows["7770001111"]["Status"], "pending")
+
     def test_status_payload_reports_last_run(self):
         payload = self.service.status_payload()
         self.assertIsNone(payload["lastRunAt"])

@@ -500,6 +500,31 @@ class ApartmentStore(AuthStoreMixin):
                 connection.rollback()
                 raise
 
+    def mark_unavailable(self, posting_ids):
+        """Mark listings as unavailable (used by the Craigslist scraper for
+        postings no longer present in search results).
+
+        'uninterested' is an explicit user decision and is never clobbered;
+        rows already 'unavailable' are left alone. Returns how many rows
+        changed."""
+        posting_ids = list(posting_ids)
+        if not posting_ids:
+            return 0
+        changed = 0
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                for id_chunk in chunks(posting_ids):
+                    placeholders = ", ".join(["%s"] * len(id_chunk))
+                    cursor.execute(
+                        "UPDATE listings SET `status`='unavailable', "
+                        "`updated_at`=UTC_TIMESTAMP(6) "
+                        "WHERE `posting_id` IN (" + placeholders + ") "
+                        "AND `status` NOT IN ('unavailable', 'uninterested')",
+                        id_chunk,
+                    )
+                    changed += cursor.rowcount
+        return changed
+
     def update_interested(self, changes):
         """Backward-compatible store adapter for the legacy boolean payload."""
         return self.update_status([

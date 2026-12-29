@@ -9,7 +9,10 @@ reads the current listings from MySQL, runs the search, fetches detail pages
 only for listings whose `detail_parsed` marker is not yet set, merges with
 fill_blanks semantics (blanks filled, never overwritten, Notes untouched),
 recomputes the computed columns across the full row set, and upserts the
-merged rows back into MySQL. The scraper is driven by an in-app poller
+merged rows back into MySQL. Existing Craigslist listings that no longer
+appear in the search results are marked Status=unavailable (the one scraper
+touch on the otherwise dashboard-owned workflow Status); "uninterested"
+rows keep the user's decision. The scraper is driven by an in-app poller
 (CRAIGSLIST_POLL_SECONDS) and by POST /api/craigslist/sync; there is no CSV
 pipeline and no host cron.
 
@@ -181,6 +184,14 @@ def haversine_miles(lat1, lon1, lat2, lon2):
 # Search (JSON API, pagination + cluster expansion)
 # --------------------------------------------------------------------------
 
+# Cluster sub-fetch failures during the most recent fetch_jsonsearch()
+# call. _run() consults this to decide whether absence from the search
+# results is meaningful: with any cluster unfetched, live postings could
+# be missing from the results, so removal marking is skipped for that run.
+# (Syncs hold the service lock, so only one fetch runs at a time.)
+_cluster_failures = []
+
+
 def is_cluster(item):
     if "geocluster" in item:
         return True
@@ -216,6 +227,7 @@ def extract_postings(data, depth=0):
                 resp.raise_for_status()
                 postings.extend(extract_postings(resp.json(), depth + 1))
             except Exception as e:
+                _cluster_failures.append(cu)
                 print(f"  (cluster fetch failed: {e})", file=sys.stderr)
             continue
         postings.append(item)
@@ -224,6 +236,7 @@ def extract_postings(data, depth=0):
 
 def fetch_jsonsearch(limit=None):
     url = BASE + "/jsonsearch/apa"
+    _cluster_failures.clear()
     raw, page, max_pages = [], 1, 1
     while page <= max_pages and page <= 12:
         params = dict(SEARCH_PARAMS)
@@ -765,6 +778,7 @@ class CraigslistService:
             "lastInserted": 0,
             "lastUpdated": 0,
             "lastNewThisRun": 0,
+            "lastMarkedUnavailable": 0,
             "lastError": None,
         }
 
@@ -789,6 +803,7 @@ class CraigslistService:
                 "lastInserted": result["inserted"],
                 "lastUpdated": result["updated"],
                 "lastNewThisRun": result["newThisRun"],
+                "lastMarkedUnavailable": result["markedUnavailable"],
                 "lastError": None,
             })
             return result
@@ -808,7 +823,16 @@ class CraigslistService:
         print(f"Craigslist sync: {len(listings)} listings from search", file=sys.stderr)
 
         new_rows, updated, skipped = [], 0, 0
+        # Every posting ID present in this run's search results, recorded
+        # BEFORE any filtering: a stored listing that fails this run's
+        # geo/criteria re-checks is still live on Craigslist and must not
+        # be flagged as removed below.
+        seen_pids = set()
         for i, l in enumerate(listings):
+            for key in (l["pid"], extract_pid(l),
+                        "url:" + l["url"] if l["url"] else None):
+                if key:
+                    seen_pids.add(key)
             # Enforce geo constraints exactly: within 4.2 mi of the center AND
             # in SF city. Anything else is skipped entirely.
             ok, why = passes_geo(l)
@@ -828,6 +852,7 @@ class CraigslistService:
                     detail = parse_detail(html, l["price"])
                     if detail.get("post_id"):
                         pid = detail["post_id"]
+                        seen_pids.add(pid)
                 except Exception as e:
                     print(f"  [{i}] detail fetch failed: {e}", file=sys.stderr)
 
@@ -943,18 +968,39 @@ class CraigslistService:
         if rows:
             result = self.store.bulk_upsert(rows)
 
+        # Removed listings: craigslist-sourced rows absent from this run's
+        # search results are gone from Craigslist — mark them unavailable
+        # via the store (the upsert itself can't touch workflow Status).
+        # Skipped entirely when any cluster fetch failed, since the results
+        # may then be missing live postings.
+        removed = []
+        if not _cluster_failures:
+            removed = [
+                r["Posting ID"] for r in rows
+                if r.get("Posting ID") and r["Posting ID"] not in seen_pids
+                and str(r.get("Source") or "").strip().lower() != "zillow"
+            ]
+        if removed:
+            marked_unavailable = self.store.mark_unavailable(removed)
+            for pid in removed:
+                print(f"  removed from Craigslist, marked unavailable: {pid}",
+                      file=sys.stderr)
+        else:
+            marked_unavailable = 0
+
         summary = {
             "ok": True,
             "inserted": result["inserted"],
             "updated": result["updated"],
             "newThisRun": len(new_rows),
             "skipped": skipped,
+            "markedUnavailable": marked_unavailable,
             "total": len(rows),
         }
         print(
             f"Craigslist sync done: {summary['inserted']} inserted, "
             f"{summary['updated']} existing, {summary['newThisRun']} new this run, "
-            f"{skipped} skipped",
+            f"{skipped} skipped, {marked_unavailable} marked unavailable",
             file=sys.stderr,
         )
         return summary

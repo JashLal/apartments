@@ -71,6 +71,17 @@ class InMemoryStore:
         for posting_id, status in updates.items():
             self.rows[posting_id]["Status"] = status
 
+    def mark_unavailable(self, posting_ids):
+        """Scraper-set unavailable status; mirrors the MySQL WHERE guard."""
+        changed = 0
+        for posting_id in posting_ids:
+            row = self.rows.get(posting_id)
+            if not row or row.get("Status") in ("unavailable", "uninterested"):
+                continue
+            row["Status"] = "unavailable"
+            changed += 1
+        return changed
+
     def bulk_upsert(self, rows):
         existing = sum(row["Posting ID"] in self.rows for row in rows)
         for row in rows:
