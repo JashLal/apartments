@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Sort, filter, and shortlist apartment listings stored in MySQL.">
-  <title>Apartment shortlist</title>
+  <meta name="description" content="Sort, filter, and shortlist apartment listings.">
+  <title>Apartment Shortlist</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <script src="/app.js" defer></script>
@@ -18,20 +18,33 @@
             <path d="M6 27V9l10-5 10 5v18M3 27h26M11 27v-7h10v7M11 12h2m6 0h2m-10 4h2m6 0h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </div>
-        <div>
-          <p class="eyebrow">Your apartment search</p>
-          <h1>A place worth calling home.</h1>
-          <p class="header-subtitle">Compare the details. Build your shortlist. Keep everything in one place.</p>
+        <div class="desktop-brand-copy">
+          <h1 class="brand-title">Apartment Shortlist</h1>
+          <span class="brand-autosave" id="autosave-note">· Auto-saves</span>
         </div>
+        <div class="mobile-brand-copy">
+          <div class="mobile-brand-title-row">
+            <span class="mobile-brand-title">Shortlist</span>
+            <span class="mobile-interested-pill" id="mobile-interested-count">0 interested</span>
+          </div>
+          <p class="mobile-header-meta" id="mobile-header-meta">Loading listings…</p>
+        </div>
+        <nav class="desktop-status-tabs" id="desktop-status-tabs" aria-label="Workflow status views"></nav>
       </div>
+
       <div class="header-actions">
-        <button class="refresh-button" id="refresh-button" type="button">
+        <div class="tz-segmented" role="group" aria-label="Timezone">
+          <button type="button" class="tz-seg-btn" data-tz-option="America/New_York">ET</button>
+          <button type="button" class="tz-seg-btn" data-tz-option="America/Los_Angeles">PT</button>
+        </div>
+        <button class="refresh-button" id="refresh-button" type="button" aria-label="Refresh listings">
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M20 6v5h-5M4 18v-5h5m9.2-3A7 7 0 0 0 6.3 6.3L4 9m16 6-2.3 2.7A7 7 0 0 1 5.8 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span>Refresh listings</span>
+          <span>Refresh</span>
         </button>
-        <button class="refresh-button" id="logout-button" type="button" hidden>
+        <button class="refresh-button mobile-tz-button" id="mobile-tz-button" type="button" aria-label="Toggle timezone">ET</button>
+        <button class="refresh-button" id="logout-button" type="button" aria-label="Sign out" hidden>
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M9 21H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h3m4 4 4 4-4 4m4-4H9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
@@ -42,124 +55,173 @@
   </header>
 
   <main class="page-shell">
-    <section class="selection-panel" aria-labelledby="selection-heading">
-      <div class="selection-copy">
-        <div class="selection-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none"><path d="m5 12 4 4L19 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </div>
-        <div>
-          <h2 id="selection-heading"><span id="selection-count">0 interested</span></h2>
-          <p id="selection-help">Status changes save to MySQL automatically.</p>
-        </div>
+    <!-- Mobile sticky search + filter trigger + chip strip (< 769px) -->
+    <section class="mobile-triage-bar" aria-label="Quick search and filters">
+      <div class="mobile-search-row">
+        <label class="mobile-search-label">
+          <span class="sr-only">Search listings</span>
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.8"/><path d="m16 16 4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <input id="mobile-search-filter" type="search" placeholder="Search title, address, hood…" autocomplete="off">
+        </label>
+        <button class="mobile-filters-trigger" id="mobile-filters-button" type="button" aria-expanded="false" aria-controls="filter-panel">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <span>Filters</span>
+          <span class="mobile-filter-badge" id="mobile-filter-badge" hidden>0</span>
+        </button>
+      </div>
+      <div class="mobile-chip-wrap">
+        <div class="mobile-chip-strip" id="mobile-chip-strip"></div>
+        <div class="mobile-chip-fade" id="mobile-chip-fade" hidden aria-hidden="true"></div>
       </div>
     </section>
 
-    <section class="filter-panel" aria-labelledby="filters-heading">
+    <div class="mobile-sheet-backdrop" id="mobile-sheet-backdrop" hidden></div>
+
+    <!-- Unified Filter & Sort Toolbar (Desktop: 1-row bar; Mobile: slide-up bottom sheet) -->
+    <section class="filter-panel" id="filter-panel" aria-labelledby="filters-heading">
+      <div class="mobile-sheet-handle" aria-hidden="true"></div>
       <div class="section-heading filter-heading">
         <div>
-          <p class="section-kicker">Narrow it down</p>
-          <h2 id="filters-heading">Filters</h2>
+          <h2 id="filters-heading">Filters &amp; Sort</h2>
+          <p class="mobile-filter-subtitle">Changes save automatically</p>
         </div>
-        <button class="text-button" id="reset-button" type="button">Reset all</button>
+        <div class="filter-heading-actions">
+          <button class="text-button" id="reset-button" type="button">Reset all</button>
+          <button class="icon-button mobile-filter-close" id="mobile-filter-close" type="button" aria-label="Close filters">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          </button>
+        </div>
       </div>
+
       <form id="filter-form">
         <div class="filter-grid">
+          <!-- Search (Desktop) -->
           <label class="field field-search">
-            <span>Search</span>
+            <span class="sr-only">Search</span>
             <span class="input-with-icon">
               <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.7"/><path d="m16 16 4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
-              <input id="search-filter" type="search" placeholder="Title, neighborhood, address…" autocomplete="off">
+              <input id="search-filter" type="search" placeholder="Search title, address, ID…" autocomplete="off">
             </span>
           </label>
-          <div class="field status-filter-field">
-            <span id="status-filter-label">Status</span>
+
+          <!-- Neighborhood Multi-Select Popover -->
+          <div class="field status-filter-field neighborhood-filter-field field-neighborhood">
+            <div class="neighborhood-field-header mobile-only-label">
+              <span id="neighborhood-filter-label">Neighborhoods</span>
+              <button class="text-button mobile-clear-hoods" id="mobile-clear-neighborhoods" type="button">All selected</button>
+            </div>
+            <details class="status-filter neighborhood-filter" id="neighborhood-filter">
+              <summary id="neighborhood-filter-summary">Neighborhoods</summary>
+              <fieldset id="neighborhood-filter-options" aria-labelledby="neighborhood-filter-label">
+                <legend class="sr-only">Filter by one or more neighborhoods</legend>
+                <div class="neighborhood-search-box">
+                  <input id="neighborhood-search" type="search" placeholder="Filter neighborhoods…" autocomplete="off" aria-label="Filter neighborhood options">
+                </div>
+                <div class="neighborhood-options-list" id="neighborhood-options-list">
+                  <label class="filter-all-option"><input type="checkbox" name="neighborhood-filter" value="all" checked><span>All neighborhoods</span></label>
+                </div>
+              </fieldset>
+            </details>
+          </div>
+
+          <!-- Tier -->
+          <label class="field field-tier">
+            <span class="mobile-only-label">Tier</span>
+            <select id="tier-filter" aria-label="Filter by tier"><option value="all">All tiers</option></select>
+          </label>
+
+          <!-- Source Multi-Select -->
+          <div class="field status-filter-field source-filter-field">
+            <span class="mobile-only-label" id="source-filter-label">Source</span>
+            <details class="status-filter source-filter" id="source-filter">
+              <summary id="source-filter-summary">All sources</summary>
+              <fieldset aria-labelledby="source-filter-label">
+                <legend class="sr-only">Filter by one or more sources</legend>
+                <label class="filter-all-option"><input type="checkbox" name="source-filter" value="all" checked><span>All sources</span></label>
+                <label><input type="checkbox" name="source-filter" value="craigslist"><span class="source-option"><img class="source-favicon" src="/favicons/craigslist.ico" alt="">Craigslist</span></label>
+                <label><input type="checkbox" name="source-filter" value="zillow"><span class="source-option"><img class="source-favicon" src="/favicons/zillow.png" alt="">Zillow</span></label>
+              </fieldset>
+            </details>
+          </div>
+
+          <!-- Status Multi-Select (shown in Mobile Filter Sheet; synced with Top Status Tabs) -->
+          <div class="field status-filter-field status-sheet-field">
+            <span class="mobile-only-label" id="status-filter-label">Workflow Status</span>
             <details class="status-filter" id="status-filter">
-              <summary id="status-filter-summary">All statuses</summary>
+              <summary id="status-filter-summary">To review</summary>
               <fieldset aria-labelledby="status-filter-label">
                 <legend class="sr-only">Filter by one or more statuses</legend>
-                <label><input type="checkbox" name="status-filter" value="all" checked><span>All statuses</span></label>
-                <label><input type="checkbox" name="status-filter" value="pending"><span class="status-pill status-pending">Pending</span></label>
-                <label><input type="checkbox" name="status-filter" value="interested"><span class="status-pill status-interested">Interested</span></label>
+                <label class="filter-all-option"><input type="checkbox" name="status-filter" value="all"><span>All statuses</span></label>
+                <label><input type="checkbox" name="status-filter" value="pending" checked><span class="status-pill status-pending">Pending</span></label>
+                <label><input type="checkbox" name="status-filter" value="interested" checked><span class="status-pill status-interested">Interested</span></label>
                 <label><input type="checkbox" name="status-filter" value="in progress"><span class="status-pill status-in-progress">In progress</span></label>
                 <label><input type="checkbox" name="status-filter" value="unavailable"><span class="status-pill status-unavailable">Unavailable</span></label>
                 <label><input type="checkbox" name="status-filter" value="uninterested"><span class="status-pill status-uninterested">Uninterested</span></label>
               </fieldset>
             </details>
           </div>
-          <div class="field status-filter-field source-filter-field">
-            <span id="source-filter-label">Source</span>
-            <details class="status-filter source-filter" id="source-filter">
-              <summary id="source-filter-summary">All sources</summary>
-              <fieldset aria-labelledby="source-filter-label">
-                <legend class="sr-only">Filter by one or more sources</legend>
-                <label><input type="checkbox" name="source-filter" value="all" checked><span>All sources</span></label>
-                <label><input type="checkbox" name="source-filter" value="craigslist"><span class="source-option"><img class="source-favicon" src="/favicons/craigslist.ico" alt="">Craigslist</span></label>
-                <label><input type="checkbox" name="source-filter" value="zillow"><span class="source-option"><img class="source-favicon" src="/favicons/zillow.png" alt="">Zillow</span></label>
-              </fieldset>
+
+          <!-- Rent Range Popover (Desktop: popover; Mobile: inline inside sheet) -->
+          <div class="field rent-popover-field">
+            <details class="status-filter rent-popover" id="rent-filter">
+              <summary id="rent-filter-summary">Rent</summary>
+              <div class="rent-popover-body">
+                <fieldset class="rent-field">
+                  <legend>Total monthly rent</legend>
+                  <div class="range-inputs">
+                    <label><span class="sr-only">Minimum total monthly rent</span><span class="currency-prefix">$</span><input id="total-min-filter" type="number" min="0" step="50" placeholder="Min" inputmode="numeric"></label>
+                    <span class="range-separator">to</span>
+                    <label><span class="sr-only">Maximum total monthly rent</span><span class="currency-prefix">$</span><input id="total-max-filter" type="number" min="0" step="50" placeholder="Max" inputmode="numeric"></label>
+                  </div>
+                </fieldset>
+                <fieldset class="rent-field">
+                  <legend>Base rent</legend>
+                  <div class="range-inputs">
+                    <label><span class="sr-only">Minimum base rent</span><span class="currency-prefix">$</span><input id="base-min-filter" type="number" min="0" step="50" placeholder="Min" inputmode="numeric"></label>
+                    <span class="range-separator">to</span>
+                    <label><span class="sr-only">Maximum base rent</span><span class="currency-prefix">$</span><input id="base-max-filter" type="number" min="0" step="50" placeholder="Max" inputmode="numeric"></label>
+                  </div>
+                </fieldset>
+                <div class="rent-popover-actions">
+                  <button class="text-button" id="rent-clear-button" type="button">Clear</button>
+                  <button class="button button-primary rent-done-button" id="rent-done-button" type="button">Done</button>
+                </div>
+              </div>
             </details>
           </div>
-          <label class="field">
-            <span>Tier</span>
-            <select id="tier-filter"><option value="all">All tiers</option></select>
-          </label>
-          <div class="field status-filter-field neighborhood-filter-field field-neighborhood">
-            <span id="neighborhood-filter-label">Neighborhood</span>
-            <details class="status-filter neighborhood-filter" id="neighborhood-filter">
-              <summary id="neighborhood-filter-summary">All neighborhoods</summary>
-              <fieldset id="neighborhood-filter-options" aria-labelledby="neighborhood-filter-label">
-                <legend class="sr-only">Filter by one or more neighborhoods</legend>
-                <label><input type="checkbox" name="neighborhood-filter" value="all" checked><span>All neighborhoods</span></label>
-              </fieldset>
-            </details>
+
+          <!-- Right-aligned Desktop Count + Sort (also Sort inside Mobile Sheet) -->
+          <div class="toolbar-right-group">
+            <span class="result-count" id="result-count" aria-live="polite">Loading listings…</span>
+            <label class="field sort-field">
+              <span class="mobile-only-label">Sort order</span>
+              <select id="sort-select" aria-label="Sort listings">
+                <option value="dateUpdated:desc" selected>Sort: Date updated (newest)</option>
+                <option value="dateUpdated:asc">Sort: Date updated (oldest)</option>
+                <option value="dateAdded:desc">Sort: Date added (newest)</option>
+                <option value="dateAdded:asc">Sort: Date added (oldest)</option>
+                <option value="availability:asc">Sort: Availability (soonest)</option>
+                <option value="availability:desc">Sort: Availability (latest)</option>
+                <option value="totalRent:asc">Sort: Rent (low to high)</option>
+                <option value="totalRent:desc">Sort: Rent (high to low)</option>
+                <option value="sqft:desc">Sort: Sq. ft. (high to low)</option>
+                <option value="sqft:asc">Sort: Sq. ft. (low to high)</option>
+              </select>
+            </label>
           </div>
-          <fieldset class="rent-field">
-            <legend>Base rent</legend>
-            <div class="range-inputs">
-              <label><span class="sr-only">Minimum base rent</span><span class="currency-prefix">$</span><input id="base-min-filter" type="number" min="0" step="50" placeholder="Min" inputmode="numeric"></label>
-              <span class="range-separator">to</span>
-              <label><span class="sr-only">Maximum base rent</span><span class="currency-prefix">$</span><input id="base-max-filter" type="number" min="0" step="50" placeholder="Max" inputmode="numeric"></label>
-            </div>
-          </fieldset>
-          <fieldset class="rent-field">
-            <legend>Total rent</legend>
-            <div class="range-inputs">
-              <label><span class="sr-only">Minimum total monthly rent</span><span class="currency-prefix">$</span><input id="total-min-filter" type="number" min="0" step="50" placeholder="Min" inputmode="numeric"></label>
-              <span class="range-separator">to</span>
-              <label><span class="sr-only">Maximum total monthly rent</span><span class="currency-prefix">$</span><input id="total-max-filter" type="number" min="0" step="50" placeholder="Max" inputmode="numeric"></label>
-            </div>
-          </fieldset>
+        </div>
+
+        <!-- Desktop Active Filter Chips Row -->
+        <div class="desktop-chip-strip" id="desktop-chip-strip" hidden></div>
+
+        <div class="mobile-filter-footer">
+          <button class="button button-primary mobile-apply-button" id="mobile-apply-filters" type="button">Show listings</button>
         </div>
       </form>
     </section>
 
-    <section class="listings-section" aria-labelledby="listings-heading">
-      <div class="listings-toolbar">
-        <div>
-          <h2 id="listings-heading">Apartment listings</h2>
-          <p class="result-count" id="result-count" aria-live="polite">Loading listings…</p>
-        </div>
-        <label class="sort-control">
-          <span>Sort by</span>
-          <select id="sort-select">
-            <option value="dateAdded:desc">Date added · newest first</option>
-            <option value="dateAdded:asc">Date added · oldest first</option>
-            <option value="dateUpdated:desc">Date updated · newest first</option>
-            <option value="dateUpdated:asc">Date updated · oldest first</option>
-            <option value="availability:asc">Availability · soonest first</option>
-            <option value="availability:desc">Availability · latest first</option>
-            <option value="sqft:asc">Square footage · low to high</option>
-            <option value="sqft:desc">Square footage · high to low</option>
-          </select>
-        </label>
-        <label class="sort-control">
-          <span>Times shown in</span>
-          <select id="timezone-select">
-            <option value="America/New_York">ET</option>
-            <option value="America/Los_Angeles">PT</option>
-          </select>
-        </label>
-      </div>
-
+    <!-- Main Split Workspace: Streamlined Table / Mobile Cards + Right Inspector Drawer -->
+    <section class="listings-section" aria-label="Apartment listings">
       <div class="data-message" id="loading-message" role="status">
         <span class="spinner" aria-hidden="true"></span>
         <span>Loading your apartment listings…</span>
@@ -170,46 +232,158 @@
         <button class="button button-primary" id="retry-button" type="button">Try again</button>
       </div>
 
-      <div class="table-shell" id="table-shell" hidden>
-        <table>
-          <caption class="sr-only">Apartment listings. Use each row's Status dropdown to update its status; changes save automatically. Use the Quick send button to send an outreach email; the Outreach column links to the email thread once one has been sent.</caption>
-          <thead>
-            <tr>
-              <th class="status-column" scope="col">Status</th>
-              <th scope="col">Apartment</th>
-              <th scope="col">Neighborhood</th>
-              <th scope="col">Layout</th>
-              <th scope="col">Laundry</th>
-              <th class="rent-column" scope="col">Monthly rent</th>
-              <th scope="col">Lease terms</th>
-              <th class="sqft-column" scope="col">Sq. ft.</th>
-              <th class="link-column" scope="col"><span class="sr-only">Listing link</span></th>
-              <th class="outreach-column" scope="col">Outreach</th>
-              <th class="send-column" scope="col">Quick send</th>
-            </tr>
-          </thead>
-          <tbody id="listings-body"></tbody>
-        </table>
-      </div>
-      <div class="empty-state" id="empty-state" hidden>
-        <div class="empty-icon" aria-hidden="true">
-          <svg viewBox="0 0 32 32" fill="none"><path d="M5 27V11L16 4l11 7v16M2 27h28M11 27v-8h10v8M11 13h2m6 0h2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <div class="workspace-split" id="workspace-split">
+        <div class="workspace-main">
+          <div class="cards-shell" id="cards-shell" hidden></div>
+
+          <div class="table-shell" id="table-shell" hidden>
+            <table>
+              <caption class="sr-only">Apartment listings. Use each row's Status dropdown to update its status; changes save automatically. Click any row to open the detail inspector.</caption>
+              <thead>
+                <tr>
+                  <th class="status-column" scope="col">Status</th>
+                  <th class="apartment-column" scope="col">Apartment</th>
+                  <th class="hood-column" scope="col">Neighborhood</th>
+                  <th class="specs-column" scope="col">Specs</th>
+                  <th class="laundry-column" scope="col">Laundry</th>
+                  <th class="rent-column" scope="col">Monthly rent</th>
+                  <th class="outreach-column" scope="col">Outreach</th>
+                  <th class="link-column" scope="col"><span class="sr-only">Original listing</span></th>
+                </tr>
+              </thead>
+              <tbody id="listings-body"></tbody>
+            </table>
+          </div>
+
+          <div class="empty-state" id="empty-state" hidden>
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 32 32" fill="none"><path d="M5 27V11L16 4l11 7v16M2 27h28M11 27v-8h10v8M11 13h2m6 0h2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+            <h3>No apartments match those filters</h3>
+            <p>Try switching to "All" or clearing a filter.</p>
+            <button class="button button-secondary" id="empty-reset-button" type="button">Reset filters</button>
+          </div>
         </div>
-        <h3>No apartments match those filters</h3>
-        <p>Try widening your rent range or clearing a filter.</p>
-        <button class="button button-secondary" id="empty-reset-button" type="button">Clear all filters</button>
+
+        <!-- Desktop Slide-Over Right Inspector Drawer (Master-Detail) -->
+        <aside class="inspector-drawer" id="inspector-drawer" aria-label="Listing inspector" hidden>
+          <div class="inspector-topbar">
+            <div class="inspector-tabs" role="tablist">
+              <button type="button" class="inspector-tab is-active" id="inspector-tab-details" data-inspector-tab="details" role="tab" aria-selected="true">Details</button>
+              <button type="button" class="inspector-tab" id="inspector-tab-outreach" data-inspector-tab="outreach" role="tab" aria-selected="false">Outreach</button>
+            </div>
+            <div class="inspector-nav">
+              <button type="button" class="inspector-nav-btn" id="inspector-prev" aria-label="Previous listing" title="Previous listing">↑</button>
+              <button type="button" class="inspector-nav-btn" id="inspector-next" aria-label="Next listing" title="Next listing">↓</button>
+              <button type="button" class="inspector-nav-btn inspector-close-btn" id="inspector-close" aria-label="Close inspector" title="Close inspector">✕</button>
+            </div>
+          </div>
+
+          <div class="inspector-body" id="inspector-body">
+            <!-- Details Pane -->
+            <div id="inspector-details-pane" class="inspector-pane">
+              <div class="inspector-header">
+                <div class="inspector-meta-row">
+                  <span class="inspector-kicker" id="inspector-kicker"></span>
+                  <span class="inspector-id" id="inspector-posting-id"></span>
+                </div>
+                <h2 class="inspector-title" id="inspector-title"></h2>
+                <a class="maps-pill" id="inspector-maps-link" target="_blank" rel="noopener noreferrer" hidden>
+                  <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M12 21s-6.5-5.3-6.5-10.5a6.5 6.5 0 1 1 13 0C18.5 15.7 12 21 12 21Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+                    <circle cx="12" cy="10.5" r="2.2" stroke="currentColor" stroke-width="1.9"/>
+                  </svg>
+                  <span id="inspector-maps-label">Open in Google Maps</span>
+                  <svg class="maps-ext-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M14 5h5v5m0-5-9 9M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </a>
+                <p class="inspector-location-fallback" id="inspector-location-fallback" hidden></p>
+              </div>
+
+              <div class="inspector-price-card">
+                <div>
+                  <strong id="inspector-price"></strong>
+                  <span id="inspector-price-caption">total monthly rent</span>
+                </div>
+                <span class="inspector-deposit" id="inspector-deposit"></span>
+              </div>
+
+              <div class="inspector-quick-grid" id="inspector-quick-grid"></div>
+              <dl class="details-grid inspector-details-list" id="inspector-details"></dl>
+            </div>
+
+            <!-- Outreach Pane (Thread or Inline Quick Send) -->
+            <div id="inspector-outreach-pane" class="inspector-pane" hidden>
+              <div class="inspector-thread-wrap" id="inspector-thread-wrap" hidden>
+                <div class="inspector-thread-header">
+                  <span class="inspector-kicker" id="inspector-thread-title">Gmail Outreach</span>
+                  <span class="outreach-sync-note" id="inspector-sync-note"></span>
+                </div>
+                <div class="email-thread" id="inspector-thread" aria-live="polite"></div>
+              </div>
+
+              <form class="inspector-compose-form" id="inspector-compose-form" hidden>
+                <p class="quick-send-note" id="inspector-compose-note">Confirm and send via Gmail. Sending moves this listing to In progress.</p>
+                <div class="inspector-compose-fields">
+                  <label class="field">
+                    <span>To (reply address)</span>
+                    <input id="inspector-send-to" type="email" placeholder="Paste landlord reply address…" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>Cc</span>
+                    <input id="inspector-send-cc" type="text" placeholder="Optional comma-separated addresses" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>Subject</span>
+                    <input id="inspector-send-subject" type="text" placeholder="Apartment inquiry" autocomplete="off">
+                  </label>
+                  <label class="field">
+                    <span>Message</span>
+                    <textarea id="inspector-send-body" rows="6" placeholder="Leave blank to send the default outreach message"></textarea>
+                  </label>
+                </div>
+                <div class="inspector-compose-actions">
+                  <button type="submit" class="button button-primary" id="inspector-send-submit">
+                    <span>Send email</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <div class="inspector-footer">
+            <span class="status-select-wrapper inspector-status-wrapper">
+              <select class="status-select status-pending" id="inspector-status" aria-label="Change listing status">
+                <option value="pending">Pending</option>
+                <option value="interested">Interested</option>
+                <option value="in progress">In progress</option>
+                <option value="unavailable">Unavailable</option>
+                <option value="uninterested">Uninterested</option>
+              </select>
+            </span>
+            <button type="button" class="button quick-send-button inspector-outreach-btn" id="inspector-outreach-btn">Send</button>
+            <a class="card-external-link inspector-ext-link" id="inspector-ext-link" target="_blank" rel="noopener noreferrer" title="Open original listing">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M14 5h5v5m0-5-9 9M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </a>
+          </div>
+        </aside>
       </div>
+
       <div class="table-footer" id="table-footer" hidden>
-        <span>Click any row to see the full listing.</span>
+        <span>Click any row to inspect details or open its address in Google Maps.</span>
         <span id="database-updated"></span>
       </div>
     </section>
   </main>
 
+  <!-- Mobile Listing Details Bottom Sheet -->
   <dialog id="listing-dialog" aria-labelledby="dialog-title">
     <div class="dialog-content">
       <div class="dialog-topbar">
-        <span class="dialog-kicker">Listing details</span>
+        <span class="dialog-kicker" id="dialog-kicker">Listing details</span>
         <button class="icon-button" id="dialog-close" type="button" aria-label="Close listing details">
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
@@ -217,6 +391,16 @@
       <div class="dialog-header">
         <div>
           <h2 id="dialog-title"></h2>
+          <a class="maps-pill" id="dialog-maps-link" target="_blank" rel="noopener noreferrer" hidden>
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 21s-6.5-5.3-6.5-10.5a6.5 6.5 0 1 1 13 0C18.5 15.7 12 21 12 21Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+              <circle cx="12" cy="10.5" r="2.2" stroke="currentColor" stroke-width="1.9"/>
+            </svg>
+            <span id="dialog-maps-label">Open in Google Maps</span>
+            <svg class="maps-ext-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M14 5h5v5m0-5-9 9M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </a>
           <p id="dialog-location"></p>
         </div>
         <span class="status-pill status-pending" id="dialog-badge">Pending</span>
@@ -239,6 +423,19 @@
       <dl class="details-grid" id="dialog-details"></dl>
 
       <div class="dialog-actions">
+        <label class="dialog-mobile-status-label">
+          <span class="sr-only">Status</span>
+          <span class="status-select-wrapper">
+            <select class="status-select status-pending" id="dialog-mobile-status">
+              <option value="pending">Pending</option>
+              <option value="interested">Interested</option>
+              <option value="in progress">In progress</option>
+              <option value="unavailable">Unavailable</option>
+              <option value="uninterested">Uninterested</option>
+            </select>
+          </span>
+        </label>
+        <button class="button quick-send-button dialog-outreach-button" id="dialog-outreach-button" type="button">Send</button>
         <a class="button button-secondary" id="dialog-link" target="_blank" rel="noopener noreferrer">
           <span id="dialog-link-label">Open listing</span>
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M14 5h5v5m0-5-9 9M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -247,6 +444,55 @@
     </div>
   </dialog>
 
+  <!-- Mobile Listing Card Template -->
+  <template id="listing-card-template">
+    <article class="listing-card">
+      <div class="card-top-row">
+        <div class="card-price-block">
+          <div class="card-price-line">
+            <strong class="card-price" data-cell="rent"></strong>
+            <span class="card-base-note" data-cell="base-note"></span>
+          </div>
+          <p class="card-hood-line">
+            <span data-cell="neighborhood"></span>
+            <span class="card-dot" aria-hidden="true">·</span>
+            <span class="card-tier" data-cell="tier"></span>
+          </p>
+        </div>
+        <div class="card-top-badges">
+          <span class="new-badge" data-cell="new-badge" hidden>New</span>
+          <span class="card-source-badge" data-cell="source-badge"></span>
+        </div>
+      </div>
+
+      <button class="card-detail-trigger" type="button" data-action="details">
+        <h3 class="card-title" data-cell="title"></h3>
+        <p class="card-submeta" data-cell="submeta"></p>
+      </button>
+
+      <div class="card-specs" data-cell="specs"></div>
+
+      <div class="card-actions">
+        <span class="status-select-wrapper card-status-wrapper">
+          <select class="status-select status-pending" data-action="status">
+            <option value="pending">Pending</option>
+            <option value="interested">Interested</option>
+            <option value="in progress">In progress</option>
+            <option value="unavailable">Unavailable</option>
+            <option value="uninterested">Uninterested</option>
+          </select>
+        </span>
+        <div class="card-outreach-slot" data-cell="outreach-action"></div>
+        <a class="card-external-link" data-cell="link" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M14 5h5v5m0-5-9 9M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </a>
+      </div>
+    </article>
+  </template>
+
+  <!-- Streamlined 8-Column Desktop Row Template -->
   <template id="listing-row-template">
     <tr>
       <td class="status-column">
@@ -260,26 +506,42 @@
           </select>
         </span>
       </td>
-      <td class="apartment-cell"><button class="title-button" type="button" data-action="details"></button></td>
-      <td data-cell="neighborhood"></td>
-      <td class="layout-cell" data-cell="layout"></td>
+      <td class="apartment-cell">
+        <div class="row-title-line">
+          <span class="new-badge" data-cell="new-badge" hidden>New</span>
+          <button class="title-button" type="button" data-action="details"></button>
+        </div>
+        <div class="row-submeta">
+          <span class="card-source-badge row-source-badge" data-cell="source-badge"></span>
+          <span class="row-submeta-text" data-cell="submeta"></span>
+        </div>
+      </td>
+      <td class="hood-cell">
+        <div class="row-hood-name" data-cell="neighborhood"></div>
+        <span class="row-tier-label" data-cell="tier"></span>
+      </td>
+      <td class="specs-cell">
+        <div class="layout-cell" data-cell="layout"></div>
+        <div class="sqft-sub" data-cell="sqft"></div>
+      </td>
       <td data-cell="laundry"></td>
-      <td class="rent-column"><strong data-cell="rent"></strong><span class="base-rent" data-cell="base-rent"></span></td>
-      <td class="lease-cell" data-cell="lease"></td>
-      <td class="sqft-column" data-cell="sqft"></td>
+      <td class="rent-column">
+        <strong data-cell="rent"></strong>
+        <span class="base-rent" data-cell="base-rent"></span>
+      </td>
+      <td class="outreach-column" data-cell="outreach-action"></td>
       <td class="link-column">
         <a class="listing-link" data-cell="link" target="_blank" rel="noopener noreferrer">
-          <img class="source-favicon" data-cell="source-favicon" src="" alt="" width="16" height="16">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M14 5h5v5m0-5-9 9M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
           <span class="sr-only" data-cell="link-label">Open listing</span>
         </a>
-      </td>
-      <td class="outreach-column" data-cell="outreach"></td>
-      <td class="send-column">
-        <button class="button quick-send-button" type="button" data-action="quick-send">Send</button>
       </td>
     </tr>
   </template>
 
+  <!-- Quick Send Confirmation Dialog (Mobile & Reply) -->
   <dialog id="quick-send-dialog" aria-labelledby="quick-send-title">
     <div class="dialog-content">
       <div class="dialog-topbar">
@@ -325,6 +587,7 @@
     </div>
   </dialog>
 
+  <!-- Outreach Thread Dialog (Mobile) -->
   <dialog id="outreach-dialog" aria-labelledby="outreach-dialog-title">
     <div class="dialog-content">
       <div class="dialog-topbar">
@@ -350,11 +613,14 @@
     </div>
   </dialog>
 
+  <!-- Action-Specific Toast with Undo -->
   <div class="toast" id="toast" role="status" aria-live="polite" hidden>
     <span class="toast-icon" aria-hidden="true"></span>
     <span id="toast-message"></span>
+    <button class="toast-undo" id="toast-undo" type="button" hidden>Undo</button>
   </div>
 
+  <!-- Login View -->
   <div class="login-view" id="login-view" hidden>
     <div class="login-card" role="dialog" aria-labelledby="login-title">
       <div class="login-brand">

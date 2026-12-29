@@ -329,6 +329,7 @@ class EmailOutreachTests(unittest.TestCase):
         with self.opener.open(self.base_url + "/api/emails/outreach") as response:
             status = json.load(response)
         self.assertEqual(status["postingIds"], ["2001", "2002"])
+        self.assertEqual(status["counts"], {"2001": 1, "2002": 1})
 
     def test_send_validates_cc_and_allows_removing_it(self):
         with self.assertRaises(HTTPError) as context:

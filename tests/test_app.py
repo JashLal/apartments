@@ -125,6 +125,15 @@ class InMemoryStore:
             row["posting_id"] for row in self.emails if row["direction"] == "outbound"
         })
 
+    def outreach_thread_counts(self):
+        outbound_ids = set(self.outreach_posting_ids())
+        counts = {}
+        for row in self.emails:
+            pid = row["posting_id"]
+            if pid in outbound_ids:
+                counts[pid] = counts.get(pid, 0) + 1
+        return counts
+
     def mark_outreach_sent(self, posting_id):
         row = self.rows.get(posting_id)
         if row and row.get("Status") in {"pending", "interested", "uninterested"}:

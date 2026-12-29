@@ -678,6 +678,18 @@ class ApartmentStore(AuthStoreMixin):
                 )
                 return [row["posting_id"] for row in cursor.fetchall()]
 
+    def outreach_thread_counts(self):
+        """Total stored email count per posting id for threads with outbound mail."""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT `posting_id`, COUNT(*) AS `total` FROM emails "
+                    "WHERE `posting_id` IN ("
+                    "  SELECT DISTINCT `posting_id` FROM emails WHERE `direction`='outbound'"
+                    ") GROUP BY `posting_id`"
+                )
+                return {row["posting_id"]: int(row["total"]) for row in cursor.fetchall()}
+
     def mark_outreach_sent(self, posting_id):
         """Move a pending/decided listing to 'in progress' once outreach is sent."""
         with self._connect() as connection:

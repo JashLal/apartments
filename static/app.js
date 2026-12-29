@@ -3,6 +3,7 @@
 
   const STATUS_OPTIONS = ["pending", "interested", "in progress", "unavailable", "uninterested"];
   const ALL_STATUSES = new Set(STATUS_OPTIONS);
+  const DEFAULT_REVIEW_STATUSES = ["pending", "interested"];
   const STATUS_LABELS = {
     pending: "Pending",
     interested: "Interested",
@@ -10,11 +11,14 @@
     unavailable: "Unavailable",
     uninterested: "Uninterested",
   };
+  const STATUS_PRESETS = [
+    { key: "active", label: "To review", statuses: DEFAULT_REVIEW_STATUSES },
+    { key: "pending", label: "Pending", statuses: ["pending"] },
+    { key: "interested", label: "Interested", statuses: ["interested"] },
+    { key: "in progress", label: "In progress", statuses: ["in progress"] },
+    { key: "all", label: "All", statuses: [] },
+  ];
   const SOURCES = { craigslist: "Craigslist", zillow: "Zillow" };
-  const SOURCE_ICONS = {
-    craigslist: "/favicons/craigslist.ico",
-    zillow: "/favicons/zillow.png",
-  };
   const MISSING_VALUES = new Set(["", "not listed", "n/a", "na", "unknown", "tbd", "-", "—"]);
   const MONTHS = {
     jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3,
@@ -25,7 +29,7 @@
   const DETAIL_ORDER = [
     "Address", "Unit number", "Neighborhood", "Tier", "Neighborhood confidence",
     "Base rent", "Total monthly rent", "Extra fees", "Deposit",
-    "Availability date", "Date added", "Date posted", "Date updated", "Date Scraped",
+    "Availability date", "Date updated", "Date added", "Date posted", "Date Scraped",
     "Bedrooms", "Bathrooms",
     "Sq ft", "Lease terms", "Laundry (in-unit / on-site / none)", "Pet policy",
     "Building amenities", "Contact email", "Source", "Posting ID", "New this run (Y/N)", "Possible repost",
@@ -36,18 +40,14 @@
     "New this run (Y/N)": "New this run",
     "Sq ft": "Square footage",
   };
-  // Timestamp-valued fields are displayed in the selected timezone (ET by
-  // default). Date-only values (legacy rows) show just the date.
   const TIMESTAMP_FIELDS = new Set(["Date added", "Date posted", "Date updated", "Date Scraped"]);
   const TIMEZONES = {
     "America/New_York": "ET",
     "America/Los_Angeles": "PT",
   };
   const DEFAULT_TIMEZONE = "America/New_York";
-  // Quick-send confirmation defaults (editable in the dialog before sending).
   const DEFAULT_OUTREACH_CC = "nguyen.jenie@gmail.com";
   const DEFAULT_OUTREACH_BODY = "intentionally left empty";
-  // Filter selections persist in a cookie so a refresh keeps your view.
   const FILTER_COOKIE_NAME = "apartment-filters";
   const FILTER_COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
   const WIDE_DETAILS = new Set([
@@ -58,6 +58,12 @@
     listings: [],
     visibleListings: [],
     activeId: null,
+    inspectorId: null,
+    inspectorTab: "details",
+    inspectorReplyTo: null,
+    inspectorSending: false,
+    inspectorEmails: [],
+    inspectorRequest: 0,
     loaded: false,
     loading: false,
     saving: false,
@@ -65,6 +71,7 @@
     timezone: DEFAULT_TIMEZONE,
     emailConfig: null,
     outreachSent: new Set(),
+    outreachCounts: new Map(),
     outreachRequest: 0,
     outreachEmails: [],
     outreachId: null,
@@ -73,11 +80,15 @@
     quickSendSending: false,
     authenticated: false,
     savedFilters: null,
+    mobileFiltersOpen: false,
+    lastToastUndo: null,
   };
 
   const elements = {
     body: document.getElementById("listings-body"),
     rowTemplate: document.getElementById("listing-row-template"),
+    cardsShell: document.getElementById("cards-shell"),
+    cardTemplate: document.getElementById("listing-card-template"),
     tableShell: document.getElementById("table-shell"),
     tableFooter: document.getElementById("table-footer"),
     emptyState: document.getElementById("empty-state"),
@@ -86,6 +97,10 @@
     errorDetail: document.getElementById("error-detail"),
     resultCount: document.getElementById("result-count"),
     databaseUpdated: document.getElementById("database-updated"),
+    autosaveNote: document.getElementById("autosave-note"),
+    desktopStatusTabs: document.getElementById("desktop-status-tabs"),
+    tzButtons: [...document.querySelectorAll("[data-tz-option]")],
+    filterPanel: document.getElementById("filter-panel"),
     filterForm: document.getElementById("filter-form"),
     search: document.getElementById("search-filter"),
     statusFilter: document.getElementById("status-filter"),
@@ -95,31 +110,86 @@
     tierFilter: document.getElementById("tier-filter"),
     neighborhoodFilter: document.getElementById("neighborhood-filter"),
     neighborhoodFilterSummary: document.getElementById("neighborhood-filter-summary"),
-    neighborhoodFilterOptions: document.getElementById("neighborhood-filter-options"),
+    neighborhoodOptionsList: document.getElementById("neighborhood-options-list"),
+    neighborhoodSearch: document.getElementById("neighborhood-search"),
+    rentFilter: document.getElementById("rent-filter"),
+    rentFilterSummary: document.getElementById("rent-filter-summary"),
+    rentClearButton: document.getElementById("rent-clear-button"),
+    rentDoneButton: document.getElementById("rent-done-button"),
     baseMin: document.getElementById("base-min-filter"),
     baseMax: document.getElementById("base-max-filter"),
     totalMin: document.getElementById("total-min-filter"),
     totalMax: document.getElementById("total-max-filter"),
     sort: document.getElementById("sort-select"),
-    timezone: document.getElementById("timezone-select"),
-    selectionPanel: document.querySelector(".selection-panel"),
-    selectionCount: document.getElementById("selection-count"),
-    selectionHelp: document.getElementById("selection-help"),
+    desktopChipStrip: document.getElementById("desktop-chip-strip"),
+    mobileInterestedCount: document.getElementById("mobile-interested-count"),
+    mobileHeaderMeta: document.getElementById("mobile-header-meta"),
+    mobileTzButton: document.getElementById("mobile-tz-button"),
+    mobileSearch: document.getElementById("mobile-search-filter"),
+    mobileFiltersButton: document.getElementById("mobile-filters-button"),
+    mobileFilterBadge: document.getElementById("mobile-filter-badge"),
+    mobileChipStrip: document.getElementById("mobile-chip-strip"),
+    mobileChipFade: document.getElementById("mobile-chip-fade"),
+    mobileSheetBackdrop: document.getElementById("mobile-sheet-backdrop"),
+    mobileFilterClose: document.getElementById("mobile-filter-close"),
+    mobileClearNeighborhoods: document.getElementById("mobile-clear-neighborhoods"),
+    mobileApplyFilters: document.getElementById("mobile-apply-filters"),
     refresh: document.getElementById("refresh-button"),
     reset: document.getElementById("reset-button"),
     emptyReset: document.getElementById("empty-reset-button"),
     retry: document.getElementById("retry-button"),
+    // Desktop Inspector Drawer
+    inspectorDrawer: document.getElementById("inspector-drawer"),
+    inspectorTabDetails: document.getElementById("inspector-tab-details"),
+    inspectorTabOutreach: document.getElementById("inspector-tab-outreach"),
+    inspectorPrev: document.getElementById("inspector-prev"),
+    inspectorNext: document.getElementById("inspector-next"),
+    inspectorClose: document.getElementById("inspector-close"),
+    inspectorDetailsPane: document.getElementById("inspector-details-pane"),
+    inspectorOutreachPane: document.getElementById("inspector-outreach-pane"),
+    inspectorKicker: document.getElementById("inspector-kicker"),
+    inspectorPostingId: document.getElementById("inspector-posting-id"),
+    inspectorTitle: document.getElementById("inspector-title"),
+    inspectorMapsLink: document.getElementById("inspector-maps-link"),
+    inspectorMapsLabel: document.getElementById("inspector-maps-label"),
+    inspectorLocationFallback: document.getElementById("inspector-location-fallback"),
+    inspectorPrice: document.getElementById("inspector-price"),
+    inspectorPriceCaption: document.getElementById("inspector-price-caption"),
+    inspectorDeposit: document.getElementById("inspector-deposit"),
+    inspectorQuickGrid: document.getElementById("inspector-quick-grid"),
+    inspectorDetails: document.getElementById("inspector-details"),
+    inspectorThreadWrap: document.getElementById("inspector-thread-wrap"),
+    inspectorThreadTitle: document.getElementById("inspector-thread-title"),
+    inspectorSyncNote: document.getElementById("inspector-sync-note"),
+    inspectorThread: document.getElementById("inspector-thread"),
+    inspectorComposeForm: document.getElementById("inspector-compose-form"),
+    inspectorComposeNote: document.getElementById("inspector-compose-note"),
+    inspectorSendTo: document.getElementById("inspector-send-to"),
+    inspectorSendCc: document.getElementById("inspector-send-cc"),
+    inspectorSendSubject: document.getElementById("inspector-send-subject"),
+    inspectorSendBody: document.getElementById("inspector-send-body"),
+    inspectorSendSubmit: document.getElementById("inspector-send-submit"),
+    inspectorStatus: document.getElementById("inspector-status"),
+    inspectorOutreachBtn: document.getElementById("inspector-outreach-btn"),
+    inspectorExtLink: document.getElementById("inspector-ext-link"),
+    // Mobile Details Dialog
     dialog: document.getElementById("listing-dialog"),
     dialogClose: document.getElementById("dialog-close"),
+    dialogKicker: document.getElementById("dialog-kicker"),
     dialogTitle: document.getElementById("dialog-title"),
+    dialogMapsLink: document.getElementById("dialog-maps-link"),
+    dialogMapsLabel: document.getElementById("dialog-maps-label"),
     dialogLocation: document.getElementById("dialog-location"),
     dialogBadge: document.getElementById("dialog-badge"),
     dialogPrice: document.getElementById("dialog-price"),
     dialogPriceCaption: document.getElementById("dialog-price-caption"),
     dialogStatus: document.getElementById("dialog-status"),
+    dialogMobileStatus: document.getElementById("dialog-mobile-status"),
+    dialogOutreachButton: document.getElementById("dialog-outreach-button"),
     dialogDetails: document.getElementById("dialog-details"),
     dialogLink: document.getElementById("dialog-link"),
     dialogLinkLabel: document.getElementById("dialog-link-label"),
+    // Quick Send & Outreach Dialogs
     quickSendDialog: document.getElementById("quick-send-dialog"),
     quickSendClose: document.getElementById("quick-send-close"),
     quickSendTitle: document.getElementById("quick-send-title"),
@@ -141,6 +211,7 @@
     outreachSyncNote: document.getElementById("outreach-sync-note"),
     toast: document.getElementById("toast"),
     toastMessage: document.getElementById("toast-message"),
+    toastUndo: document.getElementById("toast-undo"),
     loginView: document.getElementById("login-view"),
     loginForm: document.getElementById("login-form"),
     loginUsername: document.getElementById("login-username"),
@@ -220,8 +291,6 @@
     return validUtcDate(Number(match[1]), Number(match[2]), Number(match[3]));
   }
 
-  // Full ISO timestamps parse to their real instant; legacy date-only values
-  // fall back to UTC midnight of that date. Unparseable values return null.
   function parseTimestamp(value) {
     const raw = text(value);
     if (!raw) return null;
@@ -235,13 +304,11 @@
       const stored = window.localStorage.getItem("apartment-timezone");
       if (stored && TIMEZONES[stored]) return stored;
     } catch (_error) {
-      // Ignore unavailable storage (e.g. blocked cookies).
+      // Ignore unavailable storage.
     }
     return DEFAULT_TIMEZONE;
   }
 
-  // Format a UTC ISO timestamp (or legacy date-only value) in the selected
-  // timezone. Returns null when the value can't be parsed.
   function formatTimestamp(value) {
     const raw = text(value);
     const epoch = parseTimestamp(raw);
@@ -252,6 +319,19 @@
     }
     const withTime = { ...options, hour: "numeric", minute: "2-digit" };
     return `${new Intl.DateTimeFormat("en-US", withTime).format(epoch)} ${TIMEZONES[state.timezone]}`;
+  }
+
+  function formatShortTimestamp(value) {
+    const raw = text(value);
+    const epoch = parseTimestamp(raw);
+    if (epoch === null) return null;
+    const options = { month: "short", day: "numeric", timeZone: state.timezone };
+    if (!/^\d{4}-\d{2}-\d{2}T/.test(raw)) {
+      return new Intl.DateTimeFormat("en-US", options).format(epoch);
+    }
+    return new Intl.DateTimeFormat("en-US", {
+      ...options, hour: "numeric", minute: "2-digit",
+    }).format(epoch);
   }
 
   function nearestMonthDay(month, day, reference) {
@@ -265,8 +345,6 @@
     ));
   }
 
-  // Availability is free text in the source CSV. Parse common formats without
-  // changing what the user sees; unparseable/missing values always sort last.
   function parseAvailability(value, reference) {
     const original = text(value);
     const normalized = original.toLowerCase().replace(/\s+/g, " ");
@@ -317,6 +395,8 @@
     Object.keys(row || {}).forEach((key) => { raw[key] = text(row[key]); });
     const postingId = text(raw["Posting ID"]);
     const savedStatus = normalizeStatus(raw.Status);
+    const dateAdded = parseTimestamp(raw["Date added"]);
+    const dateUpdated = parseTimestamp(raw["Date updated"]) ?? dateAdded;
     return {
       raw,
       id: postingId || `row-${index + 1}`,
@@ -326,11 +406,13 @@
       baseRent: numericValue(raw["Base rent"]),
       totalRent: numericValue(raw["Total monthly rent"]),
       sqft: numericValue(raw["Sq ft"]),
-      dateAdded: parseTimestamp(raw["Date added"]),
+      dateAdded,
       datePosted: parseTimestamp(raw["Date posted"]),
-      dateUpdated: parseTimestamp(raw["Date updated"]),
+      dateUpdated,
       availability: null,
       source: normalizeSource(raw.Source),
+      isNew: text(raw["New this run (Y/N)"]).toLowerCase() === "y",
+      hasContactEmail: !isMissing(raw["Contact email"]),
       savedStatus,
       draftStatus: savedStatus,
     };
@@ -362,7 +444,12 @@
 
   function populateFilterOptions() {
     const tiers = [...new Set(state.listings.map((listing) => display(listing.raw.Tier)))];
-    const neighborhoods = [...new Set(state.listings.map((listing) => display(listing.raw.Neighborhood)))];
+    const neighborhoodCounts = new Map();
+    state.listings.forEach((listing) => {
+      const hood = display(listing.raw.Neighborhood);
+      neighborhoodCounts.set(hood, (neighborhoodCounts.get(hood) || 0) + 1);
+    });
+    const neighborhoods = [...neighborhoodCounts.keys()];
     const tierRank = (value) => {
       const match = value.match(/^Tier\s+(\d+)$/i);
       if (match) return Number(match[1]);
@@ -379,10 +466,15 @@
     });
     replaceOptions(elements.tierFilter, tiers, "All tiers");
     replaceCheckboxOptions(
-      elements.neighborhoodFilterOptions, "neighborhood-filter", neighborhoods, "All neighborhoods",
+      elements.neighborhoodOptionsList,
+      "neighborhood-filter",
+      neighborhoods,
+      "All neighborhoods",
+      neighborhoodCounts,
     );
     applySavedDynamicFilters();
     updateNeighborhoodFilter();
+    filterNeighborhoodOptions(elements.neighborhoodSearch ? elements.neighborhoodSearch.value : "");
   }
 
   function replaceOptions(select, values, allLabel) {
@@ -401,16 +493,15 @@
     select.value = values.includes(previous) ? previous : "all";
   }
 
-  function replaceCheckboxOptions(fieldset, name, values, allLabel) {
-    const previous = [...fieldset.querySelectorAll(`input[name="${name}"]:checked`)]
+  function replaceCheckboxOptions(container, name, values, allLabel, counts = null) {
+    const previous = [...container.querySelectorAll(`input[name="${name}"]:checked`)]
       .map((input) => input.value)
       .filter((value) => value !== "all");
-    const legend = fieldset.querySelector("legend");
-    fieldset.replaceChildren();
-    if (legend) fieldset.append(legend);
+    container.replaceChildren();
 
     const makeOption = (value, label, isDefault = false) => {
       const wrapper = document.createElement("label");
+      if (isDefault) wrapper.className = "filter-all-option";
       const input = document.createElement("input");
       input.type = "checkbox";
       input.name = name;
@@ -418,18 +509,39 @@
       input.defaultChecked = isDefault;
       input.checked = isDefault;
       const labelText = document.createElement("span");
+      labelText.className = "neighborhood-option-text";
       labelText.textContent = label;
       wrapper.append(input, labelText);
+      if (!isDefault && counts && counts.has(value)) {
+        const countBadge = document.createElement("span");
+        countBadge.className = "neighborhood-option-count";
+        countBadge.textContent = String(counts.get(value));
+        wrapper.append(countBadge);
+      }
       return wrapper;
     };
 
-    fieldset.append(makeOption("all", allLabel, true));
-    values.forEach((value) => fieldset.append(makeOption(value, value)));
-    setCheckboxFilter(fieldset, name, previous);
+    container.append(makeOption("all", allLabel, true));
+    values.forEach((value) => container.append(makeOption(value, value)));
+    setCheckboxFilter(container, name, previous);
+  }
+
+  function filterNeighborhoodOptions(rawQuery) {
+    if (!elements.neighborhoodOptionsList) return;
+    const query = text(rawQuery).toLowerCase();
+    elements.neighborhoodOptionsList.querySelectorAll("label").forEach((label) => {
+      const input = label.querySelector("input");
+      if (!input) return;
+      if (input.value === "all") {
+        label.hidden = Boolean(query);
+        return;
+      }
+      label.hidden = Boolean(query) && !input.value.toLowerCase().includes(query);
+    });
   }
 
   function inputNumber(input) {
-    if (input.value === "") return null;
+    if (!input || input.value === "") return null;
     const value = Number(input.value);
     return Number.isFinite(value) ? Math.max(0, value) : null;
   }
@@ -456,6 +568,8 @@
     }
     const chosen = inputs.filter((input) => input.value !== "all" && input.checked);
     if (!chosen.length) all.checked = true;
+    const hasSelection = !all.checked && chosen.length > 0;
+    container.classList.toggle("has-selection", hasSelection);
     summary.textContent = all.checked
       ? allLabel
       : chosen.length === 1
@@ -470,11 +584,32 @@
     return selectedCheckboxValues(elements.statusFilter, "status-filter");
   }
 
+  function activeStatusPreset() {
+    const chosen = selectedStatuses();
+    if (chosen.size === 0) return "all";
+    if (chosen.size === 2 && chosen.has("pending") && chosen.has("interested")) return "active";
+    if (chosen.size === 1) {
+      const only = [...chosen][0];
+      if (STATUS_PRESETS.some((preset) => preset.key === only)) return only;
+    }
+    return null;
+  }
+
+  function applyStatusPreset(presetKey) {
+    const preset = STATUS_PRESETS.find((p) => p.key === presetKey);
+    if (!preset) return;
+    setCheckboxFilter(elements.statusFilter, "status-filter", preset.statuses);
+    updateStatusFilter();
+  }
+
   function updateStatusFilter(changedInput = null) {
     syncCheckboxFilter(
       elements.statusFilter, "status-filter", elements.statusFilterSummary,
       "All statuses", "statuses", statusLabel, changedInput,
     );
+    if (activeStatusPreset() === "active") {
+      elements.statusFilterSummary.textContent = "To review";
+    }
   }
 
   function selectedSources() {
@@ -495,8 +630,33 @@
   function updateNeighborhoodFilter(changedInput = null) {
     syncCheckboxFilter(
       elements.neighborhoodFilter, "neighborhood-filter", elements.neighborhoodFilterSummary,
-      "All neighborhoods", "neighborhoods", (value) => value, changedInput,
+      "Neighborhoods", "neighborhoods", (value) => value, changedInput,
     );
+  }
+
+  function updateRentSummary() {
+    if (!elements.rentFilter || !elements.rentFilterSummary) return;
+    const baseMin = inputNumber(elements.baseMin);
+    const baseMax = inputNumber(elements.baseMax);
+    const totalMin = inputNumber(elements.totalMin);
+    const totalMax = inputNumber(elements.totalMax);
+    const hasTotal = totalMin !== null || totalMax !== null;
+    const hasBase = baseMin !== null || baseMax !== null;
+    const hasAny = hasTotal || hasBase;
+    elements.rentFilter.classList.toggle("has-selection", hasAny);
+    if (!hasAny) {
+      elements.rentFilterSummary.textContent = "Rent";
+    } else if (hasTotal && !hasBase) {
+      elements.rentFilterSummary.textContent = (
+        `${totalMin !== null ? formatMoney(totalMin) : "$0"}–${totalMax !== null ? formatMoney(totalMax) : "Any"}`
+      );
+    } else if (hasBase && !hasTotal) {
+      elements.rentFilterSummary.textContent = (
+        `Base ${baseMin !== null ? formatMoney(baseMin) : "$0"}–${baseMax !== null ? formatMoney(baseMax) : "Any"}`
+      );
+    } else {
+      elements.rentFilterSummary.textContent = "Rent (active)";
+    }
   }
 
   function currentFilters() {
@@ -544,8 +704,8 @@
     const [key, directionName] = elements.sort.value.split(":");
     const direction = directionName === "desc" ? -1 : 1;
     return listings.sort((a, b) => {
-      const aValue = a[key];
-      const bValue = b[key];
+      const aValue = key === "totalRent" ? (a.totalRent ?? a.baseRent) : a[key];
+      const bValue = key === "totalRent" ? (b.totalRent ?? b.baseRent) : b[key];
       if (aValue === null && bValue !== null) return 1;
       if (aValue !== null && bValue === null) return -1;
       if (aValue !== null && bValue !== null && aValue !== bValue) {
@@ -579,6 +739,15 @@
     return text(value).replace(/\s*\(per posting text\)/i, "");
   }
 
+  function formatAvailabilityBadge(rawValue) {
+    if (isMissing(rawValue)) return "";
+    const cleaned = text(rawValue);
+    if (/^(now|available now|today|immediate|immediately|asap)$/i.test(cleaned)) {
+      return "Avail Now";
+    }
+    return /^avail/i.test(cleaned) ? cleaned : `Avail ${cleaned}`;
+  }
+
   function safeExternalUrl(value) {
     try {
       const url = new URL(text(value));
@@ -588,6 +757,15 @@
     }
   }
 
+  function googleMapsUrl(address) {
+    if (isMissing(address)) return null;
+    const cleaned = text(address);
+    const query = /san francisco|,\s*ca\b/i.test(cleaned)
+      ? cleaned
+      : `${cleaned}, San Francisco, CA`;
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+  }
+
   function configureStatusSelect(select, listing) {
     const canEdit = listing.selectable && !state.saving;
     select.value = listing.draftStatus;
@@ -595,13 +773,84 @@
     select.disabled = !canEdit;
 
     const wrapper = select.closest(".status-select-wrapper");
-    if (!listing.selectable) {
-      wrapper.title = "This listing has no posting ID, so its status can't be saved.";
-      select.setAttribute("aria-label", `Status for ${listing.title} is locked.`);
-    } else {
-      wrapper.title = state.saving ? "Saving status decisions…" : "Choose a status";
-      select.setAttribute("aria-label", `Status for ${listing.title}`);
+    if (wrapper) {
+      wrapper.title = !listing.selectable
+        ? "This listing has no posting ID, so its status can't be saved."
+        : state.saving ? "Saving status…" : "Choose a status";
     }
+    select.setAttribute(
+      "aria-label",
+      listing.selectable ? `Status for ${listing.title}` : `Status for ${listing.title} is locked.`,
+    );
+  }
+
+  function threadButtonLabel(postingId) {
+    const count = state.outreachCounts.get(postingId) || 1;
+    return `✓ Thread (${count})`;
+  }
+
+  function createOutreachActionButton(listing) {
+    const sent = state.outreachSent.has(listing.id);
+    if (sent) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "thread-pill-button";
+      btn.dataset.action = "view-outreach";
+      btn.textContent = threadButtonLabel(listing.id);
+      btn.setAttribute("aria-label", `View outreach thread for ${listing.title}`);
+      return btn;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.action = "quick-send";
+    if (listing.hasContactEmail) {
+      btn.className = "button quick-send-button";
+      btn.textContent = "Send";
+      btn.title = emailEnabled()
+        ? "Quick send an outreach email to this listing's contact."
+        : "Gmail outreach is not configured.";
+    } else {
+      btn.className = "button quick-send-button is-add-email";
+      btn.textContent = "+ Email";
+      btn.title = emailEnabled()
+        ? "No reply email scraped yet — click to paste one and send."
+        : "Gmail outreach is not configured.";
+    }
+    btn.setAttribute("aria-label", `Outreach for ${listing.title}`);
+    if (!emailEnabled()) btn.disabled = true;
+    return btn;
+  }
+
+  function buildSubmetaFragment(listing) {
+    const frag = document.createDocumentFragment();
+    const parts = [];
+    if (!isMissing(listing.raw.Address)) {
+      parts.push({ text: text(listing.raw.Address), isAvail: false });
+    }
+    const avail = formatAvailabilityBadge(listing.raw["Availability date"]);
+    if (avail) {
+      parts.push({ text: avail, isAvail: true });
+    }
+    const updatedStr = formatShortTimestamp(listing.raw["Date updated"] || listing.raw["Date added"]);
+    if (updatedStr) {
+      parts.push({ text: `Updated ${updatedStr}`, isAvail: false });
+    }
+    if (!parts.length) {
+      frag.append(document.createTextNode("Tap for full listing details"));
+      return frag;
+    }
+    parts.forEach((part, index) => {
+      if (index > 0) frag.append(document.createTextNode(" · "));
+      if (part.isAvail) {
+        const strong = document.createElement("span");
+        strong.className = "row-submeta-avail";
+        strong.textContent = part.text;
+        frag.append(strong);
+      } else {
+        frag.append(document.createTextNode(part.text));
+      }
+    });
+    return frag;
   }
 
   function createRow(listing) {
@@ -609,38 +858,61 @@
     const row = fragment.querySelector("tr");
     row.dataset.id = listing.id;
     row.classList.toggle("is-interested", listing.savedStatus === "interested");
+    row.classList.toggle("is-selected", state.inspectorId === listing.id);
     row.classList.toggle("has-pending", listing.draftStatus !== listing.savedStatus);
 
     configureStatusSelect(fragment.querySelector('[data-action="status"]'), listing);
 
+    const newBadge = fragment.querySelector('[data-cell="new-badge"]');
+    newBadge.hidden = !listing.isNew;
+
     const titleButton = fragment.querySelector('[data-action="details"]');
     titleButton.textContent = listing.title;
     titleButton.title = listing.title;
-    titleButton.setAttribute("aria-label", `View details for ${listing.title}`);
+    titleButton.setAttribute("aria-label", `Inspect ${listing.title}`);
+
+    const sourceBadge = fragment.querySelector('[data-cell="source-badge"]');
+    sourceBadge.textContent = listing.source === "zillow" ? "Zillow" : "CL";
+    sourceBadge.className = `card-source-badge row-source-badge is-${listing.source}`;
+
+    const submetaEl = fragment.querySelector('[data-cell="submeta"]');
+    submetaEl.replaceChildren(buildSubmetaFragment(listing));
 
     fragment.querySelector('[data-cell="neighborhood"]').textContent = display(listing.neighborhood);
+    const tierEl = fragment.querySelector('[data-cell="tier"]');
+    const tierText = display(listing.raw.Tier);
+    tierEl.textContent = tierText;
+    tierEl.classList.toggle("is-ranked", /^Tier\s+\d+$/i.test(tierText));
+
     fragment.querySelector('[data-cell="layout"]').textContent = formatLayout(listing.raw);
+    fragment.querySelector('[data-cell="sqft"]').textContent = listing.sqft === null
+      ? "—" : `${numberFormatter.format(listing.sqft)} ft²`;
+
     const laundry = fragment.querySelector('[data-cell="laundry"]');
     laundry.textContent = laundryText(listing.raw["Laundry (in-unit / on-site / none)"]);
     laundry.title = display(listing.raw["Laundry (in-unit / on-site / none)"]);
 
     const totalOrBase = listing.totalRent !== null ? listing.totalRent : listing.baseRent;
-    fragment.querySelector('[data-cell="rent"]').textContent = totalOrBase === null
-      ? "—" : `${formatMoney(totalOrBase)}/mo`;
-    fragment.querySelector('[data-cell="base-rent"]').textContent = listing.baseRent === null
-      ? "" : `Base ${formatMoney(listing.baseRent)}`;
+    const rentEl = fragment.querySelector('[data-cell="rent"]');
+    if (totalOrBase === null) {
+      rentEl.textContent = "—";
+    } else {
+      rentEl.textContent = formatMoney(totalOrBase);
+      const perMo = document.createElement("span");
+      perMo.textContent = "/mo";
+      rentEl.append(perMo);
+    }
+    const baseEl = fragment.querySelector('[data-cell="base-rent"]');
+    baseEl.textContent = (
+      listing.totalRent !== null && listing.baseRent !== null && listing.totalRent !== listing.baseRent
+    ) ? `Base ${formatMoney(listing.baseRent)}` : "";
 
-    const lease = fragment.querySelector('[data-cell="lease"]');
-    lease.textContent = display(listing.raw["Lease terms"]);
-    lease.title = display(listing.raw["Lease terms"]);
-    fragment.querySelector('[data-cell="sqft"]').textContent = listing.sqft === null
-      ? "—" : `${numberFormatter.format(listing.sqft)} ft²`;
+    const outreachCell = fragment.querySelector('[data-cell="outreach-action"]');
+    outreachCell.replaceChildren(createOutreachActionButton(listing));
 
     const link = fragment.querySelector('[data-cell="link"]');
-    const favicon = fragment.querySelector('[data-cell="source-favicon"]');
     const url = safeExternalUrl(listing.raw["Direct URL"]);
     const linkLabel = `Open on ${sourceLabel(listing.source)}`;
-    favicon.src = SOURCE_ICONS[listing.source] || SOURCE_ICONS.craigslist;
     fragment.querySelector('[data-cell="link-label"]').textContent = linkLabel;
     if (url) {
       link.href = url;
@@ -650,67 +922,447 @@
       link.hidden = true;
     }
 
-    configureOutreachCells(fragment, listing);
     return fragment;
   }
 
-  function configureOutreachCells(fragment, listing) {
-    const sent = state.outreachSent.has(listing.id);
-    const outreachCell = fragment.querySelector('[data-cell="outreach"]');
-    outreachCell.replaceChildren(...createOutreachContents(listing, sent));
+  function createCard(listing) {
+    const fragment = elements.cardTemplate.content.cloneNode(true);
+    const card = fragment.querySelector(".listing-card");
+    card.dataset.id = listing.id;
+    card.classList.toggle("is-interested", listing.savedStatus === "interested");
+    card.classList.toggle("has-pending", listing.draftStatus !== listing.savedStatus);
 
-    const sendButton = fragment.querySelector('[data-action="quick-send"]');
-    sendButton.setAttribute("aria-label", `Quick send outreach for ${listing.title}`);
-    if (sent) {
-      sendButton.disabled = true;
-      sendButton.textContent = "Sent";
-      sendButton.title = "Outreach has already been sent for this listing.";
-    } else if (!emailEnabled()) {
-      sendButton.disabled = true;
-      sendButton.title = "Gmail outreach is not configured.";
+    const totalOrBase = listing.totalRent !== null ? listing.totalRent : listing.baseRent;
+    const rentEl = fragment.querySelector('[data-cell="rent"]');
+    if (totalOrBase === null) {
+      rentEl.textContent = "Price N/A";
     } else {
-      sendButton.title = "Quick send an outreach email to this listing's contact.";
+      rentEl.textContent = formatMoney(totalOrBase);
+      const perMo = document.createElement("span");
+      perMo.textContent = "/mo";
+      rentEl.append(perMo);
+    }
+
+    const baseNote = fragment.querySelector('[data-cell="base-note"]');
+    baseNote.textContent = (
+      listing.totalRent !== null && listing.baseRent !== null && listing.totalRent !== listing.baseRent
+    ) ? `(base ${formatMoney(listing.baseRent)})` : "";
+
+    fragment.querySelector('[data-cell="neighborhood"]').textContent = display(listing.neighborhood);
+    const tierEl = fragment.querySelector('[data-cell="tier"]');
+    const tierText = display(listing.raw.Tier);
+    tierEl.textContent = tierText;
+    tierEl.classList.toggle("is-ranked", /^Tier\s+\d+$/i.test(tierText));
+
+    fragment.querySelector('[data-cell="new-badge"]').hidden = !listing.isNew;
+
+    const sourceBadge = fragment.querySelector('[data-cell="source-badge"]');
+    sourceBadge.textContent = listing.source === "zillow" ? "Zillow" : "CL";
+    sourceBadge.className = `card-source-badge is-${listing.source}`;
+
+    const detailTrigger = fragment.querySelector('[data-action="details"]');
+    detailTrigger.setAttribute("aria-label", `View details for ${listing.title}`);
+    fragment.querySelector('[data-cell="title"]').textContent = listing.title;
+    fragment.querySelector('[data-cell="submeta"]').replaceChildren(buildSubmetaFragment(listing));
+
+    // Spec pills (Availability is already in the subtitle, so no duplicate Avail pill)
+    const specsContainer = fragment.querySelector('[data-cell="specs"]');
+    const addSpec = (label, isLayout = false) => {
+      if (!label || label === "—") return;
+      const pill = document.createElement("span");
+      pill.className = isLayout ? "card-spec-pill is-layout" : "card-spec-pill";
+      pill.textContent = label;
+      specsContainer.append(pill);
+    };
+    addSpec(formatLayout(listing.raw), true);
+    if (listing.sqft !== null) addSpec(`${numberFormatter.format(listing.sqft)} ft²`);
+    const laundry = laundryText(listing.raw["Laundry (in-unit / on-site / none)"]);
+    if (laundry !== "—") {
+      addSpec(/laundry/i.test(laundry) ? laundry : `${laundry} laundry`);
+    }
+
+    configureStatusSelect(fragment.querySelector('[data-action="status"]'), listing);
+
+    const outreachSlot = fragment.querySelector('[data-cell="outreach-action"]');
+    outreachSlot.replaceChildren(createOutreachActionButton(listing));
+
+    const link = fragment.querySelector('[data-cell="link"]');
+    const url = safeExternalUrl(listing.raw["Direct URL"]);
+    const linkLabel = `Open on ${sourceLabel(listing.source)}`;
+    if (url) {
+      link.href = url;
+      link.title = linkLabel;
+      link.setAttribute("aria-label", `${linkLabel}: ${listing.title}`);
+    } else {
+      link.hidden = true;
+    }
+
+    return fragment;
+  }
+
+  function isMobileViewport() {
+    return Boolean(window.matchMedia && window.matchMedia("(max-width: 768px)").matches);
+  }
+
+  function setSingleCheckboxValue(container, name, targetValue, checked) {
+    const input = [...container.querySelectorAll(`input[name="${name}"]`)]
+      .find((el) => el.value === targetValue);
+    if (!input) return null;
+    input.checked = checked;
+    return input;
+  }
+
+  function activeFilterCategoryCount() {
+    const filters = currentFilters();
+    let count = 0;
+    if (filters.sources.size) count += 1;
+    if (filters.neighborhoods.size) count += 1;
+    if (filters.tier !== "all") count += 1;
+    if (filters.baseMin !== null || filters.baseMax !== null) count += 1;
+    if (filters.totalMin !== null || filters.totalMax !== null) count += 1;
+    return count;
+  }
+
+  function renderDesktopStatusTabs() {
+    if (!elements.desktopStatusTabs) return;
+    const currentPreset = activeStatusPreset();
+    const frag = document.createDocumentFragment();
+    const countForPreset = (preset) => {
+      if (!preset.statuses.length) return state.listings.length;
+      const set = new Set(preset.statuses);
+      return state.listings.filter((l) => set.has(l.savedStatus)).length;
+    };
+
+    STATUS_PRESETS.forEach((preset) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = currentPreset === preset.key ? "status-tab-btn is-active" : "status-tab-btn";
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = preset.label;
+      const countSpan = document.createElement("span");
+      countSpan.className = "status-tab-count";
+      countSpan.textContent = String(countForPreset(preset));
+      btn.append(labelSpan, countSpan);
+      btn.addEventListener("click", () => {
+        applyStatusPreset(preset.key);
+        saveFilters();
+        renderListings();
+      });
+      frag.append(btn);
+    });
+    elements.desktopStatusTabs.replaceChildren(frag);
+  }
+
+  function renderDesktopChips() {
+    if (!elements.desktopChipStrip) return;
+    const filters = currentFilters();
+    const frag = document.createDocumentFragment();
+    const addChip = (label, onRemove) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "filter-chip";
+      const textSpan = document.createElement("span");
+      textSpan.textContent = label;
+      const closeSpan = document.createElement("span");
+      closeSpan.textContent = "✕";
+      closeSpan.setAttribute("aria-hidden", "true");
+      btn.setAttribute("aria-label", `Remove ${label} filter`);
+      btn.append(textSpan, closeSpan);
+      btn.addEventListener("click", () => {
+        onRemove();
+        saveFilters();
+        renderListings();
+      });
+      frag.append(btn);
+    };
+
+    filters.neighborhoods.forEach((hood) => {
+      addChip(hood, () => {
+        const input = setSingleCheckboxValue(
+          elements.neighborhoodFilter, "neighborhood-filter", hood, false,
+        );
+        updateNeighborhoodFilter(input);
+      });
+    });
+    if (filters.tier !== "all") {
+      addChip(filters.tier, () => { elements.tierFilter.value = "all"; });
+    }
+    filters.sources.forEach((src) => {
+      addChip(sourceLabel(src), () => {
+        const input = setSingleCheckboxValue(elements.sourceFilter, "source-filter", src, false);
+        updateSourceFilter(input);
+      });
+    });
+    const hasRent = (
+      filters.baseMin !== null || filters.baseMax !== null
+      || filters.totalMin !== null || filters.totalMax !== null
+    );
+    if (hasRent) {
+      addChip("Rent filter", () => {
+        elements.baseMin.value = "";
+        elements.baseMax.value = "";
+        elements.totalMin.value = "";
+        elements.totalMax.value = "";
+        updateRentSummary();
+      });
+    }
+
+    const hasNonDefault = (
+      frag.childNodes.length > 0
+      || Boolean(filters.query)
+      || activeStatusPreset() !== "active"
+    );
+    if (frag.childNodes.length > 0 || (hasNonDefault && Boolean(filters.query))) {
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "filter-chip-clear";
+      clearBtn.textContent = "Clear all";
+      clearBtn.addEventListener("click", resetFilters);
+      frag.append(clearBtn);
+    }
+
+    elements.desktopChipStrip.replaceChildren(frag);
+    elements.desktopChipStrip.hidden = elements.desktopChipStrip.childNodes.length === 0;
+  }
+
+  function updateMobileChipFade() {
+    const strip = elements.mobileChipStrip;
+    const fade = elements.mobileChipFade;
+    if (!strip || !fade) return;
+    const hasMoreRight = strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 4;
+    fade.hidden = !hasMoreRight;
+  }
+
+  function renderMobileChrome() {
+    if (!elements.mobileChipStrip) return;
+    if (elements.mobileSearch && document.activeElement !== elements.mobileSearch) {
+      elements.mobileSearch.value = elements.search.value;
+    }
+    if (elements.mobileTzButton) {
+      elements.mobileTzButton.textContent = TIMEZONES[state.timezone] || "ET";
+    }
+
+    const interestedCount = state.listings.filter((l) => l.savedStatus === "interested").length;
+    if (elements.mobileInterestedCount) {
+      elements.mobileInterestedCount.textContent = `${interestedCount} interested`;
+    }
+
+    const count = state.visibleListings.length;
+    const total = state.listings.length;
+    if (elements.mobileHeaderMeta) {
+      if (!state.loaded) {
+        elements.mobileHeaderMeta.textContent = elements.errorMessage.hidden
+          ? "Loading listings…" : "Listings unavailable";
+      } else {
+        elements.mobileHeaderMeta.textContent = (
+          `Showing ${count} of ${total} listing${total === 1 ? "" : "s"} · ${TIMEZONES[state.timezone]}`
+        );
+      }
+    }
+
+    const filterCount = activeFilterCategoryCount();
+    if (elements.mobileFilterBadge) {
+      elements.mobileFilterBadge.textContent = String(filterCount);
+      elements.mobileFilterBadge.hidden = filterCount === 0;
+    }
+    if (elements.mobileApplyFilters) {
+      elements.mobileApplyFilters.textContent = (
+        `Show ${count} apartment${count === 1 ? "" : "s"}`
+      );
+    }
+
+    const filters = currentFilters();
+    if (elements.mobileClearNeighborhoods) {
+      elements.mobileClearNeighborhoods.textContent = filters.neighborhoods.size
+        ? `Clear (${filters.neighborhoods.size})`
+        : "All selected";
+    }
+
+    const strip = elements.mobileChipStrip;
+    const frag = document.createDocumentFragment();
+    const currentPreset = activeStatusPreset();
+
+    STATUS_PRESETS.forEach((preset) => {
+      const isOn = currentPreset === preset.key;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = isOn ? "mobile-chip is-status-on" : "mobile-chip";
+      btn.textContent = `${isOn ? "✓ " : ""}${preset.label}`;
+      btn.setAttribute("aria-pressed", String(isOn));
+      btn.addEventListener("click", () => {
+        applyStatusPreset(preset.key);
+        saveFilters();
+        renderListings();
+      });
+      frag.append(btn);
+    });
+
+    const makeActiveChip = (label, ariaLabel, onRemove) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mobile-chip is-active-pill";
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = label;
+      const closeSpan = document.createElement("span");
+      closeSpan.textContent = "✕";
+      closeSpan.setAttribute("aria-hidden", "true");
+      btn.setAttribute("aria-label", ariaLabel);
+      btn.append(labelSpan, closeSpan);
+      btn.addEventListener("click", () => {
+        onRemove();
+        saveFilters();
+        renderListings();
+      });
+      return btn;
+    };
+
+    if (filters.neighborhoods.size > 0 && filters.neighborhoods.size <= 2) {
+      filters.neighborhoods.forEach((hood) => {
+        frag.append(makeActiveChip(hood, `Remove ${hood} filter`, () => {
+          const input = setSingleCheckboxValue(
+            elements.neighborhoodFilter, "neighborhood-filter", hood, false,
+          );
+          updateNeighborhoodFilter(input);
+        }));
+      });
+    } else if (filters.neighborhoods.size > 2) {
+      const split = document.createElement("div");
+      split.className = "mobile-chip-split";
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "split-edit";
+      editBtn.textContent = `${filters.neighborhoods.size} neighborhoods`;
+      editBtn.addEventListener("click", () => openMobileFilters(true));
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "split-clear";
+      clearBtn.textContent = "✕";
+      clearBtn.setAttribute("aria-label", "Clear neighborhood filters");
+      clearBtn.addEventListener("click", () => {
+        const allInput = setSingleCheckboxValue(
+          elements.neighborhoodFilter, "neighborhood-filter", "all", true,
+        );
+        updateNeighborhoodFilter(allInput);
+        saveFilters();
+        renderListings();
+      });
+      split.append(editBtn, clearBtn);
+      frag.append(split);
+    }
+
+    if (filters.tier !== "all") {
+      frag.append(makeActiveChip(filters.tier, `Remove ${filters.tier} filter`, () => {
+        elements.tierFilter.value = "all";
+      }));
+    }
+
+    filters.sources.forEach((src) => {
+      const label = sourceLabel(src);
+      frag.append(makeActiveChip(label, `Remove ${label} filter`, () => {
+        const input = setSingleCheckboxValue(elements.sourceFilter, "source-filter", src, false);
+        updateSourceFilter(input);
+      }));
+    });
+
+    const hasRent = (
+      filters.baseMin !== null || filters.baseMax !== null
+      || filters.totalMin !== null || filters.totalMax !== null
+    );
+    if (hasRent) {
+      frag.append(makeActiveChip("Rent range", "Clear rent filters", () => {
+        elements.baseMin.value = "";
+        elements.baseMax.value = "";
+        elements.totalMin.value = "";
+        elements.totalMax.value = "";
+        updateRentSummary();
+      }));
+    }
+
+    if (filterCount > 0 || filters.query || currentPreset !== "active") {
+      const clearAll = document.createElement("button");
+      clearAll.type = "button";
+      clearAll.className = "mobile-chip-clear";
+      clearAll.textContent = "Clear all";
+      clearAll.addEventListener("click", resetFilters);
+      frag.append(clearAll);
+    }
+
+    strip.replaceChildren(frag);
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(updateMobileChipFade);
+    } else {
+      updateMobileChipFade();
     }
   }
 
-  function createOutreachContents(listing, sent) {
-    if (!sent) {
-      const none = document.createElement("span");
-      none.className = "outreach-none";
-      none.textContent = "Not sent";
-      return [none];
+  function openMobileFilters(focusNeighborhoods = false) {
+    if (!elements.filterPanel) return;
+    state.mobileFiltersOpen = true;
+    elements.statusFilter.open = true;
+    elements.sourceFilter.open = true;
+    elements.neighborhoodFilter.open = true;
+    if (elements.rentFilter) elements.rentFilter.open = true;
+    elements.filterPanel.classList.add("is-mobile-open");
+    if (elements.mobileSheetBackdrop) elements.mobileSheetBackdrop.hidden = false;
+    if (elements.mobileFiltersButton) {
+      elements.mobileFiltersButton.setAttribute("aria-expanded", "true");
     }
-    const pill = document.createElement("span");
-    pill.className = "outreach-sent-pill";
-    pill.textContent = "Sent";
-    const view = document.createElement("button");
-    view.type = "button";
-    view.className = "text-button view-outreach-button";
-    view.dataset.action = "view-outreach";
-    view.textContent = "View outreach";
-    view.setAttribute("aria-label", `View the outreach thread for ${listing.title}`);
-    return [pill, view];
+    document.body.classList.add("mobile-sheet-open");
+    if (focusNeighborhoods && elements.neighborhoodSearch) {
+      elements.neighborhoodSearch.focus();
+    }
+  }
+
+  function closeMobileFilters() {
+    if (!elements.filterPanel || !state.mobileFiltersOpen) return;
+    state.mobileFiltersOpen = false;
+    elements.filterPanel.classList.remove("is-mobile-open");
+    if (elements.mobileSheetBackdrop) elements.mobileSheetBackdrop.hidden = true;
+    if (elements.mobileFiltersButton) {
+      elements.mobileFiltersButton.setAttribute("aria-expanded", "false");
+    }
+    document.body.classList.remove("mobile-sheet-open");
+    if (!isMobileViewport()) {
+      elements.statusFilter.open = false;
+      elements.sourceFilter.open = false;
+      elements.neighborhoodFilter.open = false;
+      if (elements.rentFilter) elements.rentFilter.open = false;
+    }
   }
 
   function renderListings() {
-    if (!state.loaded) return;
+    renderDesktopStatusTabs();
+    updateRentSummary();
+    renderDesktopChips();
+    if (!state.loaded) {
+      renderMobileChrome();
+      return;
+    }
     state.visibleListings = sortListings(filteredListings());
-    const fragment = document.createDocumentFragment();
-    state.visibleListings.forEach((listing) => fragment.append(createRow(listing)));
-    elements.body.replaceChildren(fragment);
+    const rowFragment = document.createDocumentFragment();
+    const cardFragment = document.createDocumentFragment();
+    state.visibleListings.forEach((listing) => {
+      rowFragment.append(createRow(listing));
+      if (elements.cardTemplate) cardFragment.append(createCard(listing));
+    });
+    elements.body.replaceChildren(rowFragment);
+    if (elements.cardsShell) elements.cardsShell.replaceChildren(cardFragment);
 
     const count = state.visibleListings.length;
     const total = state.listings.length;
     elements.resultCount.textContent = `${count} of ${total} listing${total === 1 ? "" : "s"}`;
     elements.tableShell.hidden = count === 0;
+    if (elements.cardsShell) elements.cardsShell.hidden = count === 0;
     elements.emptyState.hidden = count !== 0;
     elements.tableFooter.hidden = count === 0;
     if (state.lastModified) {
       elements.databaseUpdated.textContent = formatTimestamp(state.lastModified) !== null
-        ? `Database updated ${formatTimestamp(state.lastModified)}` : "";
+        ? `Last synced ${formatTimestamp(state.lastModified)}` : "";
     } else {
       elements.databaseUpdated.textContent = "";
     }
+    renderMobileChrome();
+    if (state.inspectorId) renderInspector();
   }
 
   function pendingChanges() {
@@ -724,13 +1376,13 @@
   }
 
   function renderSelection() {
-    const interestedCount = state.listings.filter((listing) => listing.savedStatus === "interested").length;
-    elements.selectionCount.textContent = `${interestedCount} interested`;
-    elements.selectionPanel.classList.toggle("has-pending", state.saving);
-    if (state.saving) {
-      elements.selectionHelp.textContent = "Saving your status change to MySQL…";
-    } else {
-      elements.selectionHelp.textContent = "Status changes save to MySQL automatically.";
+    if (elements.autosaveNote) {
+      elements.autosaveNote.textContent = state.saving ? "· Saving…" : "· Auto-saves";
+    }
+    renderDesktopStatusTabs();
+    const interestedCount = state.listings.filter((l) => l.savedStatus === "interested").length;
+    if (elements.mobileInterestedCount) {
+      elements.mobileInterestedCount.textContent = `${interestedCount} interested`;
     }
   }
 
@@ -738,27 +1390,38 @@
     renderListings();
     renderSelection();
     if (elements.dialog.open && state.activeId) renderDialog(state.activeId);
+    if (state.inspectorId) renderInspector();
   }
 
-  function updateDraft(postingId, status) {
+  function updateDraft(postingId, status, { isUndo = false } = {}) {
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing || !listing.selectable) return;
     const normalized = normalizeStatus(status);
     if (!ALL_STATUSES.has(normalized)) return;
     if (listing.draftStatus === normalized) return;
+    const previousStatus = listing.savedStatus;
     listing.draftStatus = normalized;
     renderAll();
-    saveStatusChanges();
+    saveStatusChanges({
+      label: isUndo ? `Restored to ${statusLabel(normalized)}` : `Marked as ${statusLabel(normalized)}`,
+      undoAction: isUndo ? null : () => updateDraft(postingId, previousStatus, { isUndo: true }),
+    });
   }
 
   function resetFilters() {
     elements.filterForm.reset();
-    elements.statusFilter.open = false;
-    elements.sourceFilter.open = false;
-    elements.neighborhoodFilter.open = false;
-    updateStatusFilter();
+    if (elements.mobileSearch) elements.mobileSearch.value = "";
+    filterNeighborhoodOptions("");
+    applyStatusPreset("active");
+    elements.sort.value = "dateUpdated:desc";
+    const keepOpenInSheet = state.mobileFiltersOpen && isMobileViewport();
+    elements.statusFilter.open = keepOpenInSheet;
+    elements.sourceFilter.open = keepOpenInSheet;
+    elements.neighborhoodFilter.open = keepOpenInSheet;
+    if (elements.rentFilter) elements.rentFilter.open = keepOpenInSheet;
     updateSourceFilter();
     updateNeighborhoodFilter();
+    updateRentSummary();
     clearFilterCookie();
     renderListings();
   }
@@ -822,21 +1485,22 @@
     });
   }
 
-  // Restore filter selections saved in the cookie. Tier and neighborhood
-  // wait for their options to be built from the listings (see
-  // populateFilterOptions); everything else applies immediately.
   function restoreFilters() {
     const saved = readCookie(FILTER_COOKIE_NAME);
     if (!saved || typeof saved !== "object") return;
     state.savedFilters = saved;
 
     if (typeof saved.query === "string") elements.search.value = saved.query;
-    setCheckboxFilter(elements.statusFilter, "status-filter", saved.statuses);
+    if (Array.isArray(saved.statuses)) {
+      setCheckboxFilter(elements.statusFilter, "status-filter", saved.statuses);
+    }
     setCheckboxFilter(elements.sourceFilter, "source-filter", saved.sources);
     ["baseMin", "baseMax", "totalMin", "totalMax"].forEach((key) => {
       if (typeof saved[key] === "string") {
-        const input = { baseMin: elements.baseMin, baseMax: elements.baseMax,
-          totalMin: elements.totalMin, totalMax: elements.totalMax }[key];
+        const input = {
+          baseMin: elements.baseMin, baseMax: elements.baseMax,
+          totalMin: elements.totalMin, totalMax: elements.totalMax,
+        }[key];
         input.value = saved[key];
       }
     });
@@ -925,7 +1589,7 @@
     try {
       await requestJson("/api/logout", { method: "POST" });
     } catch (_error) {
-      // The session is gone either way; fall through to the login view.
+      // Fall through to login view.
     }
     showLogin();
   }
@@ -962,11 +1626,13 @@
       if (error instanceof UnauthorizedError) return;
       if (!state.loaded) {
         elements.tableShell.hidden = true;
+        if (elements.cardsShell) elements.cardsShell.hidden = true;
         elements.tableFooter.hidden = true;
         elements.emptyState.hidden = true;
         elements.errorDetail.textContent = error.message;
         elements.errorMessage.hidden = false;
         elements.resultCount.textContent = "Listings unavailable";
+        renderMobileChrome();
       } else {
         showToast(error.message, true);
       }
@@ -977,11 +1643,12 @@
     }
   }
 
-  async function saveStatusChanges() {
-    if (state.saving) return; // The in-flight save picks up any new drafts when it loops.
+  async function saveStatusChanges(feedback = null) {
+    if (state.saving) return;
     state.saving = true;
     renderAll();
     let errorMessage = "";
+    let didSave = false;
 
     try {
       while (true) {
@@ -994,7 +1661,7 @@
             body: JSON.stringify({ changes }),
           });
           applyData(payload);
-          showToast("Status saved to MySQL.");
+          didSave = true;
         } catch (error) {
           if (error instanceof UnauthorizedError) return;
           errorMessage = error.message;
@@ -1007,15 +1674,30 @@
       renderAll();
     }
 
-    if (errorMessage) showToast(`Couldn’t save status change: ${errorMessage}`, true);
+    if (errorMessage) {
+      showToast(`Couldn’t save status change: ${errorMessage}`, true);
+    } else if (didSave) {
+      showToast(
+        (feedback && feedback.label) || "Status updated",
+        false,
+        feedback ? feedback.undoAction : null,
+      );
+    }
   }
 
-  function showToast(message, isError = false) {
+  function showToast(message, isError = false, undoAction = null) {
     window.clearTimeout(toastTimer);
+    state.lastToastUndo = typeof undoAction === "function" ? undoAction : null;
     elements.toastMessage.textContent = message;
     elements.toast.classList.toggle("is-error", isError);
+    if (elements.toastUndo) {
+      elements.toastUndo.hidden = !state.lastToastUndo;
+    }
     elements.toast.hidden = false;
-    toastTimer = window.setTimeout(() => { elements.toast.hidden = true; }, isError ? 7000 : 4200);
+    toastTimer = window.setTimeout(() => {
+      elements.toast.hidden = true;
+      state.lastToastUndo = null;
+    }, isError ? 7000 : state.lastToastUndo ? 4800 : 3400);
   }
 
   function syncDialogOpenClass() {
@@ -1042,15 +1724,22 @@
   async function loadOutreachStatus() {
     try {
       const payload = await requestJson("/api/emails/outreach");
-      state.outreachSent = new Set(payload.postingIds || []);
+      const ids = payload.postingIds || [];
+      state.outreachSent = new Set(ids);
+      const counts = payload.counts && typeof payload.counts === "object" ? payload.counts : {};
+      state.outreachCounts = new Map(
+        ids.map((id) => [id, Number(counts[id]) > 0 ? Number(counts[id]) : 1]),
+      );
     } catch (error) {
       if (error instanceof UnauthorizedError) return;
       state.outreachSent = new Set();
+      state.outreachCounts = new Map();
     }
     renderListings();
+    if (elements.dialog.open && state.activeId) renderDialog(state.activeId);
   }
 
-  function createEmailCard(email) {
+  function createEmailCard(email, onReply) {
     const card = document.createElement("article");
     card.className = `email-message email-${email.direction}`;
 
@@ -1094,13 +1783,305 @@
       reply.type = "button";
       reply.className = "text-button email-reply-button";
       reply.textContent = "Reply";
-      reply.addEventListener("click", () => openQuickSend(email.postingId, email));
+      reply.addEventListener("click", () => onReply(email));
       card.append(reply);
     }
     return card;
   }
 
+  function buildDetailItems(listing) {
+    const knownFields = new Set(DETAIL_ORDER);
+    const extraFields = Object.keys(listing.raw).filter((key) => (
+      !knownFields.has(key) && !["Title", "Status", "Interested", "Direct URL"].includes(key)
+    ));
+    const fields = DETAIL_ORDER.filter((key) => (
+      Object.prototype.hasOwnProperty.call(listing.raw, key)
+    )).concat(extraFields);
+    const fragment = document.createDocumentFragment();
+    fields.forEach((key) => {
+      const container = document.createElement("div");
+      container.className = "detail-item";
+      if (WIDE_DETAILS.has(key)) container.classList.add("detail-wide");
+      const term = document.createElement("dt");
+      term.textContent = DETAIL_LABELS[key] || key;
+      const description = document.createElement("dd");
+      let shown = text(listing.raw[key]) || "—";
+      if (key === "Source") {
+        shown = sourceLabel(normalizeSource(listing.raw[key]));
+      }
+      if (TIMESTAMP_FIELDS.has(key)) {
+        const formatted = formatTimestamp(listing.raw[key]);
+        if (formatted !== null) shown = formatted;
+      }
+      description.textContent = shown;
+      container.append(term, description);
+      fragment.append(container);
+    });
+    return fragment;
+  }
+
+  // -- Desktop Slide-Over Right Inspector Drawer ---------------------------
+
+  function openInspector(postingId, tab = "details", replyEmail = null) {
+    const listing = state.listings.find((item) => item.id === postingId);
+    if (!listing) return;
+    const changedListing = state.inspectorId !== postingId;
+    state.inspectorId = postingId;
+    state.inspectorTab = tab;
+    state.inspectorReplyTo = replyEmail ? replyEmail.id : null;
+    if (changedListing) state.inspectorEmails = [];
+
+    if (tab === "outreach") {
+      if (replyEmail || !state.outreachSent.has(postingId)) {
+        prefillInspectorCompose(listing, replyEmail);
+      } else {
+        loadInspectorEmails(postingId);
+      }
+    }
+    renderListings();
+  }
+
+  function closeInspector() {
+    if (!state.inspectorId) return;
+    state.inspectorId = null;
+    state.inspectorReplyTo = null;
+    state.inspectorEmails = [];
+    state.inspectorRequest += 1;
+    renderListings();
+  }
+
+  function stepInspector(delta) {
+    if (!state.visibleListings.length) return;
+    const idx = state.visibleListings.findIndex((item) => item.id === state.inspectorId);
+    const nextIdx = idx === -1
+      ? 0
+      : Math.max(0, Math.min(state.visibleListings.length - 1, idx + delta));
+    openInspector(state.visibleListings[nextIdx].id, "details");
+  }
+
+  function prefillInspectorCompose(listing, replyEmail = null) {
+    if (!elements.inspectorSendTo) return;
+    if (replyEmail) {
+      elements.inspectorComposeNote.textContent = `Replying to ${text(replyEmail.from)}.`;
+      elements.inspectorSendTo.value = text(replyEmail.from);
+      elements.inspectorSendSubject.value = "Re: " + text(replyEmail.subject)
+        .replace(/^\s*(re|fw|fwd)\s*:\s*/i, "");
+      elements.inspectorSendBody.value = "";
+      elements.inspectorSendBody.placeholder = "Leave blank to send the default reply";
+    } else {
+      elements.inspectorComposeNote.textContent = listing.hasContactEmail
+        ? "Confirm and send via Gmail. Sending marks this listing as In progress."
+        : "No reply email was scraped — paste the landlord's address from the listing below.";
+      elements.inspectorSendTo.value = text(listing.raw["Contact email"]);
+      elements.inspectorSendSubject.value = listing.title
+        ? `Apartment inquiry — ${listing.title}` : "Apartment inquiry";
+      elements.inspectorSendBody.value = DEFAULT_OUTREACH_BODY;
+      elements.inspectorSendBody.placeholder = "Leave blank to send the default outreach message";
+    }
+    elements.inspectorSendCc.value = DEFAULT_OUTREACH_CC;
+    updateInspectorComposeUi();
+  }
+
+  function updateInspectorComposeUi() {
+    if (!elements.inspectorComposeForm) return;
+    const sending = state.inspectorSending;
+    elements.inspectorComposeForm
+      .querySelectorAll("input, textarea, button")
+      .forEach((control) => {
+        if (control === elements.inspectorSendSubmit) return;
+        control.disabled = sending;
+      });
+    elements.inspectorSendSubmit.disabled = (
+      sending || !emailEnabled() || !elements.inspectorSendTo.value.trim()
+    );
+    elements.inspectorSendSubmit.querySelector("span").textContent = sending
+      ? "Sending…" : "Send email";
+  }
+
+  async function loadInspectorEmails(postingId) {
+    const request = ++state.inspectorRequest;
+    try {
+      const payload = await requestJson(
+        `/api/emails?postingId=${encodeURIComponent(postingId)}`,
+      );
+      if (request !== state.inspectorRequest || state.inspectorId !== postingId) return;
+      state.inspectorEmails = payload.emails || [];
+      if (state.outreachSent.has(postingId) && state.inspectorEmails.length > 0) {
+        state.outreachCounts.set(postingId, state.inspectorEmails.length);
+      }
+      renderInspector();
+    } catch (error) {
+      if (request !== state.inspectorRequest || error instanceof UnauthorizedError) return;
+      state.inspectorEmails = [];
+      renderInspector();
+      showToast(`Couldn’t load the outreach thread: ${error.message}`, true);
+    }
+  }
+
+  async function sendInspectorEmail() {
+    if (state.inspectorSending || !state.inspectorId) return;
+    const postingId = state.inspectorId;
+    const payload = {
+      postingId,
+      to: elements.inspectorSendTo.value.trim(),
+      cc: elements.inspectorSendCc.value.trim(),
+      subject: elements.inspectorSendSubject.value.trim(),
+      body: elements.inspectorSendBody.value,
+    };
+    if (state.inspectorReplyTo) payload.replyToEmailId = state.inspectorReplyTo;
+    state.inspectorSending = true;
+    updateInspectorComposeUi();
+    let successMessage = "";
+    let errorMessage = "";
+    try {
+      await requestJson("/api/email/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      successMessage = "Email sent · Marked as In progress";
+    } catch (error) {
+      if (error instanceof UnauthorizedError) return;
+      errorMessage = error.message;
+    } finally {
+      state.inspectorSending = false;
+      updateInspectorComposeUi();
+    }
+    if (successMessage) {
+      state.outreachSent.add(postingId);
+      state.outreachCounts.set(postingId, (state.outreachCounts.get(postingId) || 0) + 1);
+      state.inspectorReplyTo = null;
+      const listing = state.listings.find((item) => item.id === postingId);
+      if (listing) {
+        listing.savedStatus = "in progress";
+        listing.draftStatus = "in progress";
+      }
+      loadInspectorEmails(postingId);
+      renderAll();
+      showToast(successMessage);
+    }
+    if (errorMessage) showToast(`Couldn’t send the email: ${errorMessage}`, true);
+  }
+
+  function renderInspector() {
+    if (!elements.inspectorDrawer) return;
+    const listing = state.listings.find((item) => item.id === state.inspectorId);
+    if (!listing || isMobileViewport()) {
+      elements.inspectorDrawer.hidden = true;
+      return;
+    }
+    elements.inspectorDrawer.hidden = false;
+
+    const isDetails = state.inspectorTab === "details";
+    elements.inspectorTabDetails.classList.toggle("is-active", isDetails);
+    elements.inspectorTabDetails.setAttribute("aria-selected", String(isDetails));
+    elements.inspectorTabOutreach.classList.toggle("is-active", !isDetails);
+    elements.inspectorTabOutreach.setAttribute("aria-selected", String(!isDetails));
+    elements.inspectorDetailsPane.hidden = !isDetails;
+    elements.inspectorOutreachPane.hidden = isDetails;
+
+    elements.inspectorKicker.textContent = (
+      `${display(listing.neighborhood)} · ${display(listing.raw.Tier)} · ${sourceLabel(listing.source)}`
+    );
+    elements.inspectorPostingId.textContent = `#${listing.id}`;
+    elements.inspectorTitle.textContent = listing.title;
+
+    const mapsHref = googleMapsUrl(listing.raw.Address);
+    if (mapsHref) {
+      elements.inspectorMapsLink.href = mapsHref;
+      elements.inspectorMapsLabel.textContent = `${text(listing.raw.Address)} · Open in Google Maps`;
+      elements.inspectorMapsLink.hidden = false;
+      elements.inspectorLocationFallback.hidden = true;
+    } else {
+      elements.inspectorMapsLink.hidden = true;
+      elements.inspectorLocationFallback.textContent = display(listing.neighborhood) !== "—"
+        ? display(listing.neighborhood) : "Address not listed";
+      elements.inspectorLocationFallback.hidden = false;
+    }
+
+    const totalOrBase = listing.totalRent !== null ? listing.totalRent : listing.baseRent;
+    elements.inspectorPrice.textContent = totalOrBase === null
+      ? "Price not listed" : `${formatMoney(totalOrBase)}/mo`;
+    elements.inspectorPriceCaption.textContent = listing.totalRent !== null
+      ? "total monthly rent" : "base monthly rent";
+    elements.inspectorDeposit.textContent = !isMissing(listing.raw.Deposit)
+      ? `Deposit ${text(listing.raw.Deposit)}` : "";
+
+    const quickSpecs = [
+      ["Layout", `${formatLayout(listing.raw)}${listing.sqft !== null ? ` · ${numberFormatter.format(listing.sqft)} ft²` : ""}`],
+      ["Availability", formatAvailabilityBadge(listing.raw["Availability date"]) || "—"],
+      ["Laundry", laundryText(listing.raw["Laundry (in-unit / on-site / none)"])],
+      ["Pets", display(listing.raw["Pet policy"])],
+    ];
+    const quickFrag = document.createDocumentFragment();
+    quickSpecs.forEach(([label, val]) => {
+      const box = document.createElement("div");
+      box.className = "inspector-spec-box";
+      const s = document.createElement("span");
+      s.textContent = label;
+      const st = document.createElement("strong");
+      st.textContent = val;
+      box.append(s, st);
+      quickFrag.append(box);
+    });
+    elements.inspectorQuickGrid.replaceChildren(quickFrag);
+    elements.inspectorDetails.replaceChildren(buildDetailItems(listing));
+
+    // Outreach pane
+    const sent = state.outreachSent.has(listing.id);
+    const showingCompose = !sent || Boolean(state.inspectorReplyTo);
+    elements.inspectorThreadWrap.hidden = showingCompose;
+    elements.inspectorComposeForm.hidden = !showingCompose;
+    if (!showingCompose) {
+      elements.inspectorThreadTitle.textContent = `Gmail Thread (${state.inspectorEmails.length || state.outreachCounts.get(listing.id) || 1})`;
+      const lastSync = state.emailConfig && formatTimestamp(state.emailConfig.lastSyncAt);
+      elements.inspectorSyncNote.textContent = lastSync ? `Checked ${lastSync}` : "";
+      const threadFrag = document.createDocumentFragment();
+      if (!state.inspectorEmails.length) {
+        const empty = document.createElement("p");
+        empty.className = "email-empty";
+        empty.textContent = "Loading outreach thread…";
+        threadFrag.append(empty);
+      } else {
+        state.inspectorEmails.forEach((email) => {
+          threadFrag.append(createEmailCard(email, (reply) => {
+            openInspector(listing.id, "outreach", reply);
+          }));
+        });
+      }
+      elements.inspectorThread.replaceChildren(threadFrag);
+    } else {
+      updateInspectorComposeUi();
+    }
+
+    // Inspector footer controls
+    configureStatusSelect(elements.inspectorStatus, listing);
+    const outBtn = elements.inspectorOutreachBtn;
+    outBtn.className = sent
+      ? "thread-pill-button inspector-outreach-btn"
+      : listing.hasContactEmail
+        ? "button quick-send-button inspector-outreach-btn"
+        : "button quick-send-button is-add-email inspector-outreach-btn";
+    outBtn.textContent = sent
+      ? threadButtonLabel(listing.id)
+      : listing.hasContactEmail ? "Send" : "+ Email";
+    outBtn.disabled = !sent && !emailEnabled();
+
+    const url = safeExternalUrl(listing.raw["Direct URL"]);
+    elements.inspectorExtLink.hidden = !url;
+    if (url) {
+      elements.inspectorExtLink.href = url;
+      elements.inspectorExtLink.title = `Open on ${sourceLabel(listing.source)}`;
+    }
+  }
+
+  // -- Mobile Details, Quick Send & Outreach Dialogs -----------------------
+
   function openListing(postingId) {
+    if (!isMobileViewport()) {
+      openInspector(postingId, "details");
+      return;
+    }
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing) return;
     state.activeId = postingId;
@@ -1111,9 +2092,11 @@
     }
   }
 
-  // -- quick send (confirmation dialog) ------------------------------------
-
   function openQuickSend(postingId, replyEmail = null) {
+    if (!isMobileViewport() && !elements.dialog.open && !elements.outreachDialog.open) {
+      openInspector(postingId, "outreach", replyEmail);
+      return;
+    }
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing) return;
     if (!replyEmail && state.outreachSent.has(postingId)) return;
@@ -1189,7 +2172,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      successMessage = `Email sent to ${payload.to}.`;
+      successMessage = "Email sent · Marked as In progress";
     } catch (error) {
       if (error instanceof UnauthorizedError) return;
       errorMessage = error.message;
@@ -1199,6 +2182,7 @@
     }
     if (successMessage) {
       state.outreachSent.add(postingId);
+      state.outreachCounts.set(postingId, (state.outreachCounts.get(postingId) || 0) + 1);
       const listing = state.listings.find((item) => item.id === postingId);
       if (listing) {
         listing.savedStatus = "in progress";
@@ -1212,9 +2196,11 @@
     if (errorMessage) showToast(`Couldn’t send the email: ${errorMessage}`, true);
   }
 
-  // -- outreach thread modal ------------------------------------------------
-
   function openOutreach(postingId) {
+    if (!isMobileViewport() && !elements.dialog.open) {
+      openInspector(postingId, "outreach");
+      return;
+    }
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing) return;
     state.outreachId = postingId;
@@ -1244,6 +2230,10 @@
       );
       if (request !== state.outreachRequest || state.outreachId !== postingId) return;
       state.outreachEmails = payload.emails || [];
+      if (state.outreachSent.has(postingId) && state.outreachEmails.length > 0) {
+        state.outreachCounts.set(postingId, state.outreachEmails.length);
+        renderListings();
+      }
       renderOutreachThread();
     } catch (error) {
       if (request !== state.outreachRequest || error instanceof UnauthorizedError) return;
@@ -1261,7 +2251,9 @@
       empty.textContent = "No emails yet for this listing.";
       fragment.append(empty);
     } else {
-      state.outreachEmails.forEach((email) => fragment.append(createEmailCard(email)));
+      state.outreachEmails.forEach((email) => {
+        fragment.append(createEmailCard(email, (reply) => openQuickSend(email.postingId, reply)));
+      });
     }
     elements.outreachThread.replaceChildren(fragment);
   }
@@ -1272,46 +2264,52 @@
       elements.dialog.close();
       return;
     }
+    if (elements.dialogKicker) {
+      elements.dialogKicker.textContent = (
+        `${display(listing.neighborhood)} · ${display(listing.raw.Tier)} · ${sourceLabel(listing.source)}`
+      );
+    }
     elements.dialogTitle.textContent = listing.title;
-    const location = [listing.raw.Neighborhood, listing.raw.Address]
-      .filter((value) => !isMissing(value));
-    elements.dialogLocation.textContent = location.length ? location.join(" · ") : "Location not listed";
+
+    const mapsHref = googleMapsUrl(listing.raw.Address);
+    if (mapsHref && elements.dialogMapsLink) {
+      elements.dialogMapsLink.href = mapsHref;
+      elements.dialogMapsLabel.textContent = `${text(listing.raw.Address)} · Open in Google Maps`;
+      elements.dialogMapsLink.hidden = false;
+      elements.dialogLocation.hidden = true;
+    } else {
+      if (elements.dialogMapsLink) elements.dialogMapsLink.hidden = true;
+      elements.dialogLocation.textContent = display(listing.neighborhood) !== "—"
+        ? display(listing.neighborhood) : "Location not listed";
+      elements.dialogLocation.hidden = false;
+    }
+
     setStatusBadge(elements.dialogBadge, listing.savedStatus);
 
     const totalOrBase = listing.totalRent !== null ? listing.totalRent : listing.baseRent;
-    elements.dialogPrice.textContent = totalOrBase === null ? "Price not listed" : `${formatMoney(totalOrBase)}/mo`;
+    elements.dialogPrice.textContent = totalOrBase === null
+      ? "Price not listed" : `${formatMoney(totalOrBase)}/mo`;
     elements.dialogPriceCaption.textContent = listing.totalRent !== null
       ? "total monthly rent" : "base monthly rent";
-    configureStatusSelect(elements.dialogStatus, listing);
 
-    const knownFields = new Set(DETAIL_ORDER);
-    const extraFields = Object.keys(listing.raw).filter((key) => (
-      !knownFields.has(key) && !["Title", "Status", "Interested", "Direct URL"].includes(key)
-    ));
-    const fields = DETAIL_ORDER.filter((key) => (
-      Object.prototype.hasOwnProperty.call(listing.raw, key)
-    )).concat(extraFields);
-    const fragment = document.createDocumentFragment();
-    fields.forEach((key) => {
-      const container = document.createElement("div");
-      container.className = "detail-item";
-      if (WIDE_DETAILS.has(key)) container.classList.add("detail-wide");
-      const term = document.createElement("dt");
-      term.textContent = DETAIL_LABELS[key] || key;
-      const description = document.createElement("dd");
-      let shown = text(listing.raw[key]) || "—";
-      if (key === "Source") {
-        shown = sourceLabel(normalizeSource(listing.raw[key]));
-      }
-      if (TIMESTAMP_FIELDS.has(key)) {
-        const formatted = formatTimestamp(listing.raw[key]);
-        if (formatted !== null) shown = formatted;
-      }
-      description.textContent = shown;
-      container.append(term, description);
-      fragment.append(container);
-    });
-    elements.dialogDetails.replaceChildren(fragment);
+    configureStatusSelect(elements.dialogStatus, listing);
+    if (elements.dialogMobileStatus) {
+      configureStatusSelect(elements.dialogMobileStatus, listing);
+    }
+    if (elements.dialogOutreachButton) {
+      const sent = state.outreachSent.has(listing.id);
+      elements.dialogOutreachButton.className = sent
+        ? "thread-pill-button dialog-outreach-button"
+        : listing.hasContactEmail
+          ? "button quick-send-button dialog-outreach-button"
+          : "button quick-send-button is-add-email dialog-outreach-button";
+      elements.dialogOutreachButton.textContent = sent
+        ? threadButtonLabel(listing.id)
+        : listing.hasContactEmail ? "Send" : "+ Email";
+      elements.dialogOutreachButton.disabled = !sent && !emailEnabled();
+    }
+
+    elements.dialogDetails.replaceChildren(buildDetailItems(listing));
 
     const url = safeExternalUrl(listing.raw["Direct URL"]);
     elements.dialogLink.hidden = !url;
@@ -1325,65 +2323,233 @@
     }
   }
 
-  elements.filterForm.addEventListener("submit", (event) => event.preventDefault());
-  elements.filterForm.addEventListener("input", (event) => {
-    if (event.target.name === "status-filter") updateStatusFilter(event.target);
-    if (event.target.name === "source-filter") updateSourceFilter(event.target);
-    if (event.target.name === "neighborhood-filter") updateNeighborhoodFilter(event.target);
-    saveFilters();
-    renderListings();
-  });
-  elements.filterForm.addEventListener("change", () => {
-    saveFilters();
-    renderListings();
-  });
-  elements.sort.addEventListener("change", () => {
-    saveFilters();
-    renderListings();
-  });
-  elements.timezone.addEventListener("change", () => {
-    state.timezone = TIMEZONES[elements.timezone.value] ? elements.timezone.value : DEFAULT_TIMEZONE;
+  function applyTimezone(nextTimezone) {
+    state.timezone = TIMEZONES[nextTimezone] ? nextTimezone : DEFAULT_TIMEZONE;
+    elements.tzButtons.forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.tzOption === state.timezone);
+    });
     try {
       window.localStorage.setItem("apartment-timezone", state.timezone);
     } catch (_error) {
       // Ignore unavailable storage.
     }
     renderAll();
+  }
+
+  // -- Event Listeners -----------------------------------------------------
+
+  elements.filterForm.addEventListener("submit", (event) => event.preventDefault());
+  elements.filterForm.addEventListener("input", (event) => {
+    if (event.target === elements.neighborhoodSearch) {
+      filterNeighborhoodOptions(elements.neighborhoodSearch.value);
+      return;
+    }
+    if (event.target.name === "status-filter") updateStatusFilter(event.target);
+    if (event.target.name === "source-filter") updateSourceFilter(event.target);
+    if (event.target.name === "neighborhood-filter") updateNeighborhoodFilter(event.target);
+    saveFilters();
+    renderListings();
   });
+  elements.filterForm.addEventListener("change", (event) => {
+    if (event.target === elements.neighborhoodSearch) return;
+    saveFilters();
+    renderListings();
+  });
+
+  if (elements.rentClearButton) {
+    elements.rentClearButton.addEventListener("click", () => {
+      elements.baseMin.value = "";
+      elements.baseMax.value = "";
+      elements.totalMin.value = "";
+      elements.totalMax.value = "";
+      saveFilters();
+      renderListings();
+    });
+  }
+  if (elements.rentDoneButton) {
+    elements.rentDoneButton.addEventListener("click", () => {
+      if (elements.rentFilter) elements.rentFilter.open = false;
+    });
+  }
+
+  elements.tzButtons.forEach((btn) => {
+    btn.addEventListener("click", () => applyTimezone(btn.dataset.tzOption));
+  });
+  if (elements.mobileTzButton) {
+    elements.mobileTzButton.addEventListener("click", () => {
+      applyTimezone(
+        state.timezone === "America/New_York" ? "America/Los_Angeles" : "America/New_York",
+      );
+    });
+  }
+
+  if (elements.mobileSearch) {
+    elements.mobileSearch.addEventListener("input", () => {
+      elements.search.value = elements.mobileSearch.value;
+      saveFilters();
+      renderListings();
+    });
+  }
+  if (elements.mobileFiltersButton) {
+    elements.mobileFiltersButton.addEventListener("click", () => {
+      if (state.mobileFiltersOpen) closeMobileFilters();
+      else openMobileFilters();
+    });
+  }
+  if (elements.mobileFilterClose) {
+    elements.mobileFilterClose.addEventListener("click", closeMobileFilters);
+  }
+  if (elements.mobileApplyFilters) {
+    elements.mobileApplyFilters.addEventListener("click", closeMobileFilters);
+  }
+  if (elements.mobileSheetBackdrop) {
+    elements.mobileSheetBackdrop.addEventListener("click", closeMobileFilters);
+  }
+  if (elements.mobileClearNeighborhoods) {
+    elements.mobileClearNeighborhoods.addEventListener("click", () => {
+      const allInput = setSingleCheckboxValue(
+        elements.neighborhoodFilter, "neighborhood-filter", "all", true,
+      );
+      updateNeighborhoodFilter(allInput);
+      saveFilters();
+      renderListings();
+    });
+  }
+  if (elements.mobileChipStrip) {
+    elements.mobileChipStrip.addEventListener("scroll", updateMobileChipFade);
+    elements.mobileChipStrip.addEventListener("wheel", (event) => {
+      if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        event.preventDefault();
+        elements.mobileChipStrip.scrollLeft += event.deltaY;
+      }
+    }, { passive: false });
+  }
+
+  if (window.matchMedia) {
+    const mobileQuery = window.matchMedia("(max-width: 768px)");
+    const onViewportChange = (event) => {
+      if (!event.matches) {
+        closeMobileFilters();
+        elements.statusFilter.open = false;
+        elements.sourceFilter.open = false;
+        elements.neighborhoodFilter.open = false;
+        if (elements.rentFilter) elements.rentFilter.open = false;
+      } else {
+        closeInspector();
+      }
+      updateMobileChipFade();
+    };
+    if (typeof mobileQuery.addEventListener === "function") {
+      mobileQuery.addEventListener("change", onViewportChange);
+    }
+  }
+
   elements.reset.addEventListener("click", resetFilters);
   elements.emptyReset.addEventListener("click", resetFilters);
   elements.refresh.addEventListener("click", () => loadListings());
   elements.retry.addEventListener("click", () => loadListings());
 
-  elements.body.addEventListener("change", (event) => {
+  if (elements.toastUndo) {
+    elements.toastUndo.addEventListener("click", () => {
+      if (state.lastToastUndo) {
+        const undo = state.lastToastUndo;
+        state.lastToastUndo = null;
+        undo();
+      }
+    });
+  }
+
+  function handleListingStatusChange(event, itemSelector) {
     const select = event.target.closest('select[data-action="status"]');
     if (!select) return;
-    const row = select.closest("tr[data-id]");
-    if (row) updateDraft(row.dataset.id, select.value);
-  });
+    const item = select.closest(itemSelector);
+    if (item) updateDraft(item.dataset.id, select.value);
+  }
 
-  elements.body.addEventListener("click", (event) => {
-    const row = event.target.closest("tr[data-id]");
-    if (!row) return;
+  function handleListingClick(event, itemSelector, openOnContainerTap) {
+    const item = event.target.closest(itemSelector);
+    if (!item) return;
     if (event.target.closest('[data-action="details"]')) {
-      openListing(row.dataset.id);
+      openListing(item.dataset.id);
       return;
     }
     if (event.target.closest('[data-action="quick-send"]')) {
-      openQuickSend(row.dataset.id);
+      openQuickSend(item.dataset.id);
       return;
     }
     if (event.target.closest('[data-action="view-outreach"]')) {
-      openOutreach(row.dataset.id);
+      openOutreach(item.dataset.id);
       return;
     }
     if (event.target.closest("a, button, input, label, select")) return;
-    openListing(row.dataset.id);
-  });
+    if (openOnContainerTap) openListing(item.dataset.id);
+  }
 
+  elements.body.addEventListener("change", (event) => handleListingStatusChange(event, "tr[data-id]"));
+  elements.body.addEventListener("click", (event) => handleListingClick(event, "tr[data-id]", true));
+  if (elements.cardsShell) {
+    elements.cardsShell.addEventListener("change", (event) => (
+      handleListingStatusChange(event, ".listing-card[data-id]")
+    ));
+    elements.cardsShell.addEventListener("click", (event) => (
+      handleListingClick(event, ".listing-card[data-id]", false)
+    ));
+  }
+
+  // Inspector events
+  if (elements.inspectorTabDetails) {
+    elements.inspectorTabDetails.addEventListener("click", () => {
+      if (state.inspectorId) openInspector(state.inspectorId, "details");
+    });
+  }
+  if (elements.inspectorTabOutreach) {
+    elements.inspectorTabOutreach.addEventListener("click", () => {
+      if (state.inspectorId) openInspector(state.inspectorId, "outreach");
+    });
+  }
+  if (elements.inspectorPrev) {
+    elements.inspectorPrev.addEventListener("click", () => stepInspector(-1));
+  }
+  if (elements.inspectorNext) {
+    elements.inspectorNext.addEventListener("click", () => stepInspector(1));
+  }
+  if (elements.inspectorClose) {
+    elements.inspectorClose.addEventListener("click", closeInspector);
+  }
+  if (elements.inspectorStatus) {
+    elements.inspectorStatus.addEventListener("change", () => {
+      if (state.inspectorId) updateDraft(state.inspectorId, elements.inspectorStatus.value);
+    });
+  }
+  if (elements.inspectorOutreachBtn) {
+    elements.inspectorOutreachBtn.addEventListener("click", () => {
+      if (state.inspectorId) openInspector(state.inspectorId, "outreach");
+    });
+  }
+  if (elements.inspectorComposeForm) {
+    elements.inspectorComposeForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      sendInspectorEmail();
+    });
+    elements.inspectorComposeForm.addEventListener("input", updateInspectorComposeUi);
+  }
+
+  // Mobile Dialog events
   elements.dialogStatus.addEventListener("change", () => {
     if (state.activeId) updateDraft(state.activeId, elements.dialogStatus.value);
   });
+  if (elements.dialogMobileStatus) {
+    elements.dialogMobileStatus.addEventListener("change", () => {
+      if (state.activeId) updateDraft(state.activeId, elements.dialogMobileStatus.value);
+    });
+  }
+  if (elements.dialogOutreachButton) {
+    elements.dialogOutreachButton.addEventListener("click", () => {
+      if (!state.activeId) return;
+      if (state.outreachSent.has(state.activeId)) openOutreach(state.activeId);
+      else openQuickSend(state.activeId);
+    });
+  }
   elements.dialogClose.addEventListener("click", () => elements.dialog.close());
 
   elements.quickSendForm.addEventListener("submit", (event) => {
@@ -1425,20 +2591,31 @@
   });
 
   document.addEventListener("click", (event) => {
+    if (isMobileViewport()) return;
     if (!elements.statusFilter.contains(event.target)) elements.statusFilter.open = false;
     if (!elements.sourceFilter.contains(event.target)) elements.sourceFilter.open = false;
     if (!elements.neighborhoodFilter.contains(event.target)) elements.neighborhoodFilter.open = false;
+    if (elements.rentFilter && !elements.rentFilter.contains(event.target)) {
+      elements.rentFilter.open = false;
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      if (state.mobileFiltersOpen) closeMobileFilters();
+      else if (state.inspectorId) closeInspector();
+    }
   });
 
   elements.loginForm.addEventListener("submit", submitLogin);
   elements.logoutButton.addEventListener("click", () => { logout(); });
 
-  state.timezone = loadTimezone();
-  elements.timezone.value = state.timezone;
+  applyTimezone(loadTimezone());
   restoreFilters();
   updateStatusFilter();
   updateSourceFilter();
   updateNeighborhoodFilter();
+  updateRentSummary();
   renderSelection();
   loadEmailConfig();
   loadListings();

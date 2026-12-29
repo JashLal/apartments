@@ -139,9 +139,13 @@ class EmailService:
 
     def outreach_status(self):
         """Posting ids that already have at least one outbound outreach email."""
+        posting_ids = self.store.outreach_posting_ids()
+        counts_fn = getattr(self.store, "outreach_thread_counts", None)
+        counts = counts_fn() if callable(counts_fn) else {pid: 1 for pid in posting_ids}
         return {
             "ok": True,
-            "postingIds": self.store.outreach_posting_ids(),
+            "postingIds": posting_ids,
+            "counts": counts,
         }
 
     # -- sending ----------------------------------------------------------
