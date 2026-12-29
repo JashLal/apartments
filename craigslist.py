@@ -364,7 +364,6 @@ AMBIGUOUS_LABELS = {"lower nob hill", "soma", "south of market", "soma / south b
 # Coarse lat/lon boxes, checked in order. (name, tier, lat_min, lat_max, lon_min, lon_max)
 GEO_BOXES = [
     # Excluded
-    ("Tenderloin (Geary to Market, Van Ness to Mason)", "Excluded", 37.7755, 37.7840, -122.4228, -122.4100),
     ("East SoMa (east of 7th)", "Excluded", 37.7690, 37.7790, -122.4118, -122.3980),
     ("Presidio", "Excluded", 37.7920, 37.8150, -122.4900, -122.4400),
     ("Mission Bay", "Excluded", 37.7660, 37.7760, -122.4000, -122.3860),
@@ -385,12 +384,12 @@ GEO_BOXES = [
     # Tier 3
     ("Inner Sunset", "Tier 3", 37.7560, 37.7770, -122.4780, -122.4560),
     ("Inner Richmond/Lone Mountain", "Tier 3", 37.7760, 37.7870, -122.4780, -122.4540),
-    ("Lower Nob Hill (north of Geary)", "Tier 3", 37.7840, 37.7865, -122.4230, -122.4110),
-    ("Nob Hill", "Tier 3", 37.7865, 37.7950, -122.4230, -122.4110),
+    ("Lower Nob Hill (Geary to California)", "Tier 3", 37.7840, 37.7910, -122.4230, -122.4110),
+    ("Nob Hill", "Tier 3", 37.7910, 37.7950, -122.4230, -122.4110),
     ("Lower Pacific Heights", "Tier 3", 37.7860, 37.7950, -122.4430, -122.4230),
     # Tier 4
     ("Mission", "Tier 4", 37.7480, 37.7660, -122.4280, -122.4040),
-    ("Civic Center (near City Hall/Van Ness)", "Tier 4", 37.7765, 37.7820, -122.4230, -122.4120),
+    ("Civic Center (near City Hall/Van Ness)", "Tier 4", 37.7765, 37.7840, -122.4230, -122.4120),
     ("Noe Valley", "Tier 4", 37.7430, 37.7560, -122.4380, -122.4200),
     ("West SoMa (west of 7th)", "Tier 4", 37.7690, 37.7790, -122.4230, -122.4118),
 ]
@@ -426,6 +425,39 @@ def market_lat(lon):
     return 37.774 + (lon + 122.4226) * 0.585
 
 
+# Tenderloin: the downtown grid is rotated, so a flat lat/lon box over-
+# and under-covers it. Street-aligned quadrilateral, edges inclusive:
+# south = Geary, north = Turk, west = Larkin, east = Mason.
+#   SW 37°46'56.6"N 122°25'02.5"W   SE 37°47'00.5"N 122°24'33.0"W
+#   NE 37°47'13.9"N 122°24'35.7"W   NW 37°47'09.9"N 122°25'05.2"W
+TENDERLOIN_POLY = [
+    (37.7823889, -122.4173611),  # SW: Geary & Larkin
+    (37.7834722, -122.4091667),  # SE: Geary & Mason
+    (37.7871944, -122.4099167),  # NE: Turk & Mason
+    (37.7860833, -122.4181111),  # NW: Turk & Larkin
+]
+
+
+def point_in_polygon(lat, lon, poly):
+    """True if (lat, lon) is inside poly or exactly on its edge
+    (ray casting with an inclusive boundary test)."""
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        la1, lo1 = poly[i]
+        la2, lo2 = poly[(i + 1) % n]
+        cross = (lo2 - lo1) * (lat - la1) - (la2 - la1) * (lon - lo1)
+        if (abs(cross) < 1e-9
+                and min(lo1, lo2) <= lon <= max(lo1, lo2)
+                and min(la1, la2) <= lat <= max(la1, la2)):
+            return True  # on a boundary edge
+        if (lo1 > lon) != (lo2 > lon):
+            lat_at = la1 + (lon - lo1) * (la2 - la1) / (lo2 - lo1)
+            if lat < lat_at:
+                inside = not inside
+    return inside
+
+
 def geo_label(lat, lon):
     """Coarse rectangle lookup. Returns (name, tier, confidence) or None."""
     if lat is None or lon is None:
@@ -440,6 +472,9 @@ def geo_label(lat, lon):
         if lon <= -122.4114:  # west of 7th St
             return ("West SoMa (west of 7th)", "Tier 4", "Low (coarse geo)")
         return ("East SoMa (east of 7th)", "Excluded", "Low (coarse geo)")
+    # Tenderloin polygon (street-aligned) — replaces its old flat-box slot
+    if point_in_polygon(lat, lon, TENDERLOIN_POLY):
+        return ("Tenderloin (Geary to Turk, Larkin to Mason)", "Excluded", "Low (coarse geo)")
     for name, tier, la, lb, oa, ob in GEO_BOXES:
         if la <= lat <= lb and oa <= lon <= ob:
             return (name, tier, "Low (coarse geo)")
@@ -466,9 +501,9 @@ def classify_neighborhood(cl_label, lat, lon):
     if cl_label in AMBIGUOUS_LABELS and g:
         # cross-check ambiguous labels against geo box
         if cl_label == "lower nob hill":
-            if g[1] == "Excluded":  # south of Geary = Tenderloin per your rules
+            if g[1] == "Excluded":  # south of Geary, inside TL box = Tenderloin per your rules
                 return ("Tenderloin", "Excluded", "Medium (label + geo)")
-            return ("Lower Nob Hill (north of Geary)", g[1], "Medium (label + geo)")
+            return ("Lower Nob Hill (Geary to California)", g[1], "Medium (label + geo)")
         # soma variants
         if g[0].startswith("West SoMa"):
             return ("West SoMa", "Tier 4", "Medium (label + geo)")
