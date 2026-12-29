@@ -51,7 +51,6 @@
   };
   const DEFAULT_TIMEZONE = "America/New_York";
   const DEFAULT_OUTREACH_CC = "nguyen.jenie@gmail.com";
-  const DEFAULT_OUTREACH_BODY = "intentionally left empty";
   const FILTER_COOKIE_NAME = "apartment-filters";
   const FILTER_COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
   const WIDE_DETAILS = new Set([
@@ -225,6 +224,26 @@
   };
 
   let toastTimer;
+
+  function defaultOutreachBody(listing) {
+    let address = text(listing.raw.Address);
+    const unit = text(listing.raw["Unit number"]);
+    if (address && unit) address = `${address} — Unit ${unit}`;
+    if (!address) address = "[Address/Unit #]";
+    const lease = text(listing.raw["Lease terms"]) || "[12-month]";
+    return [
+      "Hello,",
+      "",
+      `I’m interested in renting ${address}. I’m looking for a ${lease} lease starting around [Date] for me and my partner, Jenie, as well as her pet Chihuahua, Mocha.`,
+      "",
+      "For context, I work full-time as a Software Engineer at Block and Jenie works full-time as a Business Analyst at Procentrix. We have good credit scores (766 and 848 respectively) and meet the 3x monthly income requirement. Happy to provide more details on our qualifications if desired.",
+      "",
+      "I’d love to schedule a tour. I’m available to view the unit on [Day/Time] or [Day/Time]. You can also reach me directly at (240) 515-5092.",
+      "",
+      "Best,",
+      "Jash Lal",
+    ].join("\n");
+  }
 
   function text(value) {
     return value === null || value === undefined ? "" : String(value).trim();
@@ -1909,7 +1928,7 @@
       elements.inspectorSendTo.value = text(listing.raw["Contact email"]);
       elements.inspectorSendSubject.value = listing.title
         ? `Apartment inquiry — ${listing.title}` : "Apartment inquiry";
-      elements.inspectorSendBody.value = DEFAULT_OUTREACH_BODY;
+      elements.inspectorSendBody.value = defaultOutreachBody(listing);
       elements.inspectorSendBody.placeholder = "Leave blank to send the default outreach message";
     }
     elements.inspectorSendCc.value = DEFAULT_OUTREACH_CC;
@@ -2156,7 +2175,7 @@
       elements.quickSendTo.value = text(listing.raw["Contact email"]);
       elements.quickSendSubject.value = listing.title
         ? `Apartment inquiry — ${listing.title}` : "Apartment inquiry";
-      elements.quickSendBody.value = DEFAULT_OUTREACH_BODY;
+      elements.quickSendBody.value = defaultOutreachBody(listing);
       elements.quickSendBody.placeholder = "Leave blank to send the default outreach message";
     }
     elements.quickSendCc.value = DEFAULT_OUTREACH_CC;

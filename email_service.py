@@ -49,24 +49,35 @@ def default_subject(listing):
 
 
 def default_body(listing):
-    lines = ["Hi,", ""]
-    title = (listing.get("Title") or "").strip()
-    neighborhood = (listing.get("Neighborhood") or "").strip()
-    described = title or "your listing"
-    if title and neighborhood:
-        described = "{} in {}".format(title, neighborhood)
-    lines.append("I'm interested in {} and wanted to ask if it's still available.".format(described))
+    """Prefilled outreach draft; address and lease terms come from the listing
+    when available, everything else keeps its bracketed placeholder."""
     address = (listing.get("Address") or "").strip()
-    if address:
-        lines.append("I believe this is the one at {}.".format(address))
-    lines.extend([
+    unit = (listing.get("Unit number") or "").strip()
+    if address and unit:
+        address = "{} — Unit {}".format(address, unit)
+    if not address:
+        address = "[Address/Unit #]"
+    lease = (listing.get("Lease terms") or "").strip() or "[12-month]"
+    return "\n".join([
+        "Hello,",
         "",
-        "If it is, I'd be glad to arrange a time to see the place and to share",
-        "any rental application details you need.",
+        "I’m interested in renting {}. I’m looking for a {} lease starting "
+        "around [Date] for me and my partner, Jenie, as well as her pet "
+        "Chihuahua, Mocha.".format(address, lease),
         "",
-        "Thank you,",
+        "For context, I work full-time as a Software Engineer at Block and "
+        "Jenie works full-time as a Business Analyst at Procentrix. We have "
+        "good credit scores (766 and 848 respectively) and meet the 3x "
+        "monthly income requirement. Happy to provide more details on our "
+        "qualifications if desired.",
+        "",
+        "I’d love to schedule a tour. I’m available to view the unit on "
+        "[Day/Time] or [Day/Time]. You can also reach me directly at "
+        "(240) 515-5092.",
+        "",
+        "Best,",
+        "Jash Lal",
     ])
-    return "\n".join(lines)
 
 
 def _iso(value):

@@ -283,7 +283,9 @@ class EmailOutreachTests(unittest.TestCase):
         self.assertEqual(email["direction"], "outbound")
         self.assertEqual(email["to"], "landlord@example.com")
         self.assertEqual(email["subject"], "Apartment inquiry — Sunny studio")
-        self.assertIn("still available", email["body"])
+        self.assertIn("555 Ellis St", email["body"])
+        self.assertIn("[12-month] lease", email["body"])
+        self.assertIn("Jash Lal", email["body"])
         self.assertEqual(email["postingId"], "2001")
 
         # The Gmail identifiers were stored so replies can match.
