@@ -68,7 +68,8 @@ select:disabled {
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
-select:focus-visible {
+select:focus-visible,
+summary:focus-visible {
   outline: 3px solid rgba(23, 107, 77, 0.24);
   outline-offset: 2px;
 }
@@ -715,11 +716,10 @@ td {
 }
 
 .status-filter summary {
-  display: flex;
+  position: relative;
+  display: block;
+  overflow: hidden;
   height: 39px;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
   padding: 8px 30px 8px 10px;
   border: 1px solid #d7ded7;
   border-radius: 7px;
@@ -727,8 +727,15 @@ td {
   color: var(--ink);
   cursor: pointer;
   font-size: 12px;
+  line-height: 21px;
   list-style: none;
-  position: relative;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.status-filter summary:hover {
+  border-color: #b6c2b9;
 }
 
 .status-filter summary::-webkit-details-marker {
@@ -737,10 +744,13 @@ td {
 
 .status-filter summary::after {
   position: absolute;
+  top: 50%;
   right: 11px;
+  transform: translateY(-50%);
   color: #78847c;
   content: "▾";
   font-size: 11px;
+  line-height: 1;
 }
 
 .status-filter[open] summary {
@@ -762,6 +772,13 @@ td {
   border-radius: 9px;
   background: #fff;
   box-shadow: 0 10px 30px rgba(21, 42, 32, 0.14);
+}
+
+.neighborhood-filter fieldset {
+  width: min(max(100%, 250px), calc(100vw - 48px));
+  max-height: 320px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .status-filter fieldset label {
@@ -786,6 +803,7 @@ td {
 }
 
 input[type="checkbox"] {
+  flex: none;
   width: 16px;
   height: 16px;
   margin: 0;

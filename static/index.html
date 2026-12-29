@@ -102,10 +102,16 @@
             <span>Tier</span>
             <select id="tier-filter"><option value="all">All tiers</option></select>
           </label>
-          <label class="field field-neighborhood">
-            <span>Neighborhood</span>
-            <select id="neighborhood-filter"><option value="all">All neighborhoods</option></select>
-          </label>
+          <div class="field status-filter-field neighborhood-filter-field field-neighborhood">
+            <span id="neighborhood-filter-label">Neighborhood</span>
+            <details class="status-filter neighborhood-filter" id="neighborhood-filter">
+              <summary id="neighborhood-filter-summary">All neighborhoods</summary>
+              <fieldset id="neighborhood-filter-options" aria-labelledby="neighborhood-filter-label">
+                <legend class="sr-only">Filter by one or more neighborhoods</legend>
+                <label><input type="checkbox" name="neighborhood-filter" value="all" checked><span>All neighborhoods</span></label>
+              </fieldset>
+            </details>
+          </div>
           <fieldset class="rent-field">
             <legend>Base rent</legend>
             <div class="range-inputs">

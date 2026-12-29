@@ -94,6 +94,8 @@
     sourceFilterSummary: document.getElementById("source-filter-summary"),
     tierFilter: document.getElementById("tier-filter"),
     neighborhoodFilter: document.getElementById("neighborhood-filter"),
+    neighborhoodFilterSummary: document.getElementById("neighborhood-filter-summary"),
+    neighborhoodFilterOptions: document.getElementById("neighborhood-filter-options"),
     baseMin: document.getElementById("base-min-filter"),
     baseMax: document.getElementById("base-max-filter"),
     totalMin: document.getElementById("total-min-filter"),
@@ -376,8 +378,11 @@
       return a.localeCompare(b);
     });
     replaceOptions(elements.tierFilter, tiers, "All tiers");
-    replaceOptions(elements.neighborhoodFilter, neighborhoods, "All neighborhoods");
-    applySavedSelectFilters();
+    replaceCheckboxOptions(
+      elements.neighborhoodFilterOptions, "neighborhood-filter", neighborhoods, "All neighborhoods",
+    );
+    applySavedDynamicFilters();
+    updateNeighborhoodFilter();
   }
 
   function replaceOptions(select, values, allLabel) {
@@ -396,62 +401,102 @@
     select.value = values.includes(previous) ? previous : "all";
   }
 
+  function replaceCheckboxOptions(fieldset, name, values, allLabel) {
+    const previous = [...fieldset.querySelectorAll(`input[name="${name}"]:checked`)]
+      .map((input) => input.value)
+      .filter((value) => value !== "all");
+    const legend = fieldset.querySelector("legend");
+    fieldset.replaceChildren();
+    if (legend) fieldset.append(legend);
+
+    const makeOption = (value, label, isDefault = false) => {
+      const wrapper = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.name = name;
+      input.value = value;
+      input.defaultChecked = isDefault;
+      input.checked = isDefault;
+      const labelText = document.createElement("span");
+      labelText.textContent = label;
+      wrapper.append(input, labelText);
+      return wrapper;
+    };
+
+    fieldset.append(makeOption("all", allLabel, true));
+    values.forEach((value) => fieldset.append(makeOption(value, value)));
+    setCheckboxFilter(fieldset, name, previous);
+  }
+
   function inputNumber(input) {
     if (input.value === "") return null;
     const value = Number(input.value);
     return Number.isFinite(value) ? Math.max(0, value) : null;
   }
 
-  function selectedStatuses() {
-    const selected = [...elements.statusFilter.querySelectorAll('input[name="status-filter"]:checked')]
+  function selectedCheckboxValues(container, name) {
+    const selected = [...container.querySelectorAll(`input[name="${name}"]:checked`)]
       .map((input) => input.value);
     if (!selected.length || selected.includes("all")) return new Set();
     return new Set(selected);
+  }
+
+  function syncCheckboxFilter(
+    container, name, summary, allLabel, pluralNoun, formatSingle, changedInput = null,
+  ) {
+    const inputs = [...container.querySelectorAll(`input[name="${name}"]`)];
+    const all = inputs.find((input) => input.value === "all");
+    if (!all) return;
+    if (changedInput) {
+      if (changedInput.value === "all" && changedInput.checked) {
+        inputs.forEach((input) => { if (input !== all) input.checked = false; });
+      } else if (changedInput.value !== "all" && changedInput.checked) {
+        all.checked = false;
+      }
+    }
+    const chosen = inputs.filter((input) => input.value !== "all" && input.checked);
+    if (!chosen.length) all.checked = true;
+    summary.textContent = all.checked
+      ? allLabel
+      : chosen.length === 1
+        ? formatSingle(chosen[0].value)
+        : `${chosen.length} ${pluralNoun}`;
+    summary.title = all.checked
+      ? ""
+      : chosen.map((input) => formatSingle(input.value)).join(", ");
+  }
+
+  function selectedStatuses() {
+    return selectedCheckboxValues(elements.statusFilter, "status-filter");
   }
 
   function updateStatusFilter(changedInput = null) {
-    const inputs = [...elements.statusFilter.querySelectorAll('input[name="status-filter"]')];
-    const all = inputs.find((input) => input.value === "all");
-    if (changedInput) {
-      if (changedInput.value === "all" && changedInput.checked) {
-        inputs.forEach((input) => { if (input !== all) input.checked = false; });
-      } else if (changedInput.value !== "all" && changedInput.checked) {
-        all.checked = false;
-      }
-    }
-    const chosen = inputs.filter((input) => input.value !== "all" && input.checked);
-    if (!chosen.length) all.checked = true;
-    elements.statusFilterSummary.textContent = all.checked
-      ? "All statuses"
-      : chosen.length === 1
-        ? statusLabel(chosen[0].value)
-        : `${chosen.length} statuses`;
+    syncCheckboxFilter(
+      elements.statusFilter, "status-filter", elements.statusFilterSummary,
+      "All statuses", "statuses", statusLabel, changedInput,
+    );
   }
 
   function selectedSources() {
-    const selected = [...elements.sourceFilter.querySelectorAll('input[name="source-filter"]:checked')]
-      .map((input) => input.value);
-    if (!selected.length || selected.includes("all")) return new Set();
-    return new Set(selected);
+    return selectedCheckboxValues(elements.sourceFilter, "source-filter");
   }
 
   function updateSourceFilter(changedInput = null) {
-    const inputs = [...elements.sourceFilter.querySelectorAll('input[name="source-filter"]')];
-    const all = inputs.find((input) => input.value === "all");
-    if (changedInput) {
-      if (changedInput.value === "all" && changedInput.checked) {
-        inputs.forEach((input) => { if (input !== all) input.checked = false; });
-      } else if (changedInput.value !== "all" && changedInput.checked) {
-        all.checked = false;
-      }
-    }
-    const chosen = inputs.filter((input) => input.value !== "all" && input.checked);
-    if (!chosen.length) all.checked = true;
-    elements.sourceFilterSummary.textContent = all.checked
-      ? "All sources"
-      : chosen.length === 1
-        ? sourceLabel(chosen[0].value)
-        : `${chosen.length} sources`;
+    syncCheckboxFilter(
+      elements.sourceFilter, "source-filter", elements.sourceFilterSummary,
+      "All sources", "sources", sourceLabel, changedInput,
+    );
+  }
+
+  function selectedNeighborhoods() {
+    return selectedCheckboxValues(elements.neighborhoodFilter, "neighborhood-filter");
+  }
+
+  function updateNeighborhoodFilter(changedInput = null) {
+    syncCheckboxFilter(
+      elements.neighborhoodFilter, "neighborhood-filter", elements.neighborhoodFilterSummary,
+      "All neighborhoods", "neighborhoods", (value) => value, changedInput,
+    );
   }
 
   function currentFilters() {
@@ -460,7 +505,7 @@
       statuses: selectedStatuses(),
       sources: selectedSources(),
       tier: elements.tierFilter.value,
-      neighborhood: elements.neighborhoodFilter.value,
+      neighborhoods: selectedNeighborhoods(),
       baseMin: inputNumber(elements.baseMin),
       baseMax: inputNumber(elements.baseMax),
       totalMin: inputNumber(elements.totalMin),
@@ -487,8 +532,8 @@
       if (filters.sources.size && !filters.sources.has(listing.source)) return false;
       if (filters.tier !== "all" && display(listing.raw.Tier) !== filters.tier) return false;
       if (
-        filters.neighborhood !== "all"
-        && display(listing.raw.Neighborhood) !== filters.neighborhood
+        filters.neighborhoods.size
+        && !filters.neighborhoods.has(display(listing.raw.Neighborhood))
       ) return false;
       return inRange(listing.baseRent, filters.baseMin, filters.baseMax)
         && inRange(listing.totalRent, filters.totalMin, filters.totalMax);
@@ -708,8 +753,12 @@
 
   function resetFilters() {
     elements.filterForm.reset();
+    elements.statusFilter.open = false;
+    elements.sourceFilter.open = false;
+    elements.neighborhoodFilter.open = false;
     updateStatusFilter();
     updateSourceFilter();
+    updateNeighborhoodFilter();
     clearFilterCookie();
     renderListings();
   }
@@ -747,12 +796,14 @@
       .map((input) => input.value);
     const sources = [...elements.sourceFilter.querySelectorAll('input[name="source-filter"]:checked')]
       .map((input) => input.value);
+    const neighborhoods = [...elements.neighborhoodFilter.querySelectorAll('input[name="neighborhood-filter"]:checked')]
+      .map((input) => input.value);
     writeCookie(FILTER_COOKIE_NAME, {
       query: elements.search.value,
       statuses,
       sources,
       tier: elements.tierFilter.value,
-      neighborhood: elements.neighborhoodFilter.value,
+      neighborhoods,
       baseMin: elements.baseMin.value,
       baseMax: elements.baseMax.value,
       totalMin: elements.totalMin.value,
@@ -793,14 +844,22 @@
     if (sortOption) elements.sort.value = saved.sort;
   }
 
-  function applySavedSelectFilters() {
+  function applySavedDynamicFilters() {
     const saved = state.savedFilters;
     if (!saved) return;
-    [[elements.tierFilter, saved.tier], [elements.neighborhoodFilter, saved.neighborhood]]
-      .forEach(([select, value]) => {
-        if (typeof value !== "string" || value === "all") return;
-        if ([...select.options].some((option) => option.value === value)) select.value = value;
-      });
+    if (typeof saved.tier === "string" && saved.tier !== "all") {
+      if ([...elements.tierFilter.options].some((option) => option.value === saved.tier)) {
+        elements.tierFilter.value = saved.tier;
+      }
+    }
+    const savedNeighborhoods = Array.isArray(saved.neighborhoods)
+      ? saved.neighborhoods
+      : typeof saved.neighborhood === "string" && saved.neighborhood !== "all"
+        ? [saved.neighborhood]
+        : null;
+    if (savedNeighborhoods) {
+      setCheckboxFilter(elements.neighborhoodFilter, "neighborhood-filter", savedNeighborhoods);
+    }
     state.savedFilters = null;
   }
 
@@ -1270,6 +1329,7 @@
   elements.filterForm.addEventListener("input", (event) => {
     if (event.target.name === "status-filter") updateStatusFilter(event.target);
     if (event.target.name === "source-filter") updateSourceFilter(event.target);
+    if (event.target.name === "neighborhood-filter") updateNeighborhoodFilter(event.target);
     saveFilters();
     renderListings();
   });
@@ -1367,6 +1427,7 @@
   document.addEventListener("click", (event) => {
     if (!elements.statusFilter.contains(event.target)) elements.statusFilter.open = false;
     if (!elements.sourceFilter.contains(event.target)) elements.sourceFilter.open = false;
+    if (!elements.neighborhoodFilter.contains(event.target)) elements.neighborhoodFilter.open = false;
   });
 
   elements.loginForm.addEventListener("submit", submitLogin);
@@ -1377,6 +1438,7 @@
   restoreFilters();
   updateStatusFilter();
   updateSourceFilter();
+  updateNeighborhoodFilter();
   renderSelection();
   loadEmailConfig();
   loadListings();
