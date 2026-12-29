@@ -232,6 +232,10 @@ class ApartmentStore(AuthStoreMixin):
             # Per-listing marker replacing the old cl_cache HTML cache: a
             # detail page is fetched at most once per listing ever.
             "`detail_parsed` DATETIME(6) NULL DEFAULT NULL",
+            # Per-listing user-interaction marker: NULL means "New to me";
+            # set when the user opens details, clicks the listing link,
+            # changes status, or sends outreach. Never cleared by scrapers.
+            "`seen_at` DATETIME(6) NULL DEFAULT NULL",
             "`created_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
             "`updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) "
             "ON UPDATE CURRENT_TIMESTAMP(6)",
@@ -247,7 +251,7 @@ class ApartmentStore(AuthStoreMixin):
             "`{}` AS `{}`".format(column, field)
             for field, column in FIELD_TO_COLUMN.items()
         ]
-        return "SELECT " + ", ".join(columns) + ", `updated_at` FROM listings"
+        return "SELECT " + ", ".join(columns) + ", `updated_at`, `seen_at` FROM listings"
 
     @staticmethod
     def _build_listing_rows_sql():
@@ -334,6 +338,15 @@ class ApartmentStore(AuthStoreMixin):
             cursor.execute(
                 "ALTER TABLE listings ADD COLUMN `detail_parsed` DATETIME(6) "
                 "NULL DEFAULT NULL"
+            )
+        if "seen_at" not in existing:
+            cursor.execute(
+                "ALTER TABLE listings ADD COLUMN `seen_at` DATETIME(6) "
+                "NULL DEFAULT NULL"
+            )
+            cursor.execute(
+                "UPDATE listings SET `seen_at`=UTC_TIMESTAMP(6), `updated_at`=`updated_at` "
+                "WHERE `status`!='pending' AND `seen_at` IS NULL"
             )
 
     @staticmethod
@@ -432,7 +445,9 @@ class ApartmentStore(AuthStoreMixin):
             row = dict(database_row)
             row["Status"] = normalize_status(row.get("Status"))
             updated_at = row.pop("updated_at")
+            seen_at = row.pop("seen_at", None)
             row["Date Scraped"] = utc_isoformat(updated_at)
+            row["Seen at"] = utc_isoformat(seen_at) or ""
             if last_modified is None or updated_at > last_modified:
                 last_modified = updated_at
             listings.append(row)
@@ -488,7 +503,9 @@ class ApartmentStore(AuthStoreMixin):
                         )
 
                     cursor.executemany(
-                        "UPDATE listings SET `status`=%s, `updated_at`=UTC_TIMESTAMP(6) "
+                        "UPDATE listings SET `status`=%s, "
+                        "`seen_at`=COALESCE(`seen_at`, UTC_TIMESTAMP(6)), "
+                        "`updated_at`=UTC_TIMESTAMP(6) "
                         "WHERE `posting_id`=%s",
                         [
                             (updates[posting_id], posting_id)
@@ -499,6 +516,26 @@ class ApartmentStore(AuthStoreMixin):
             except Exception:
                 connection.rollback()
                 raise
+
+    def mark_seen(self, posting_ids):
+        """Mark listings as seen by the user without bumping updated_at."""
+        posting_ids = [str(pid).strip() for pid in posting_ids if str(pid or "").strip()]
+        if not posting_ids:
+            return 0
+        changed = 0
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                for id_chunk in chunks(posting_ids):
+                    placeholders = ", ".join(["%s"] * len(id_chunk))
+                    cursor.execute(
+                        "UPDATE listings SET `seen_at`=UTC_TIMESTAMP(6), "
+                        "`updated_at`=`updated_at` "
+                        "WHERE `posting_id` IN (" + placeholders + ") "
+                        "AND `seen_at` IS NULL",
+                        id_chunk,
+                    )
+                    changed += cursor.rowcount
+        return changed
 
     def mark_unavailable(self, posting_ids):
         """Mark listings as unavailable (used by the Craigslist scraper for
@@ -696,6 +733,7 @@ class ApartmentStore(AuthStoreMixin):
             with connection.cursor() as cursor:
                 cursor.execute(
                     "UPDATE listings SET `status`='in progress', "
+                    "`seen_at`=COALESCE(`seen_at`, UTC_TIMESTAMP(6)), "
                     "`updated_at`=UTC_TIMESTAMP(6) WHERE `posting_id`=%s "
                     "AND `status` IN ('pending', 'interested', 'uninterested')",
                     (posting_id,),
@@ -1010,6 +1048,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path in {"/api/status", "/api/interested"}:
             self._update_status()
             return
+        if path == "/api/seen":
+            self._mark_seen()
+            return
         if path == "/api/logout":
             self._logout()
             return
@@ -1050,6 +1091,39 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except (OSError, pymysql.MySQLError) as error:
             self.log_error("Could not save status decisions to MySQL: %s", error)
             self._send_error_json(500, "Could not save selections: " + str(error))
+
+    def _mark_seen(self):
+        try:
+            content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                self._send_error_json(415, "Content-Type must be application/json.")
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > MAX_REQUEST_BYTES:
+                self._send_error_json(413, "Request body is empty or too large.")
+                return
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Expected a JSON object.")
+            if "postingIds" in payload:
+                raw_ids = payload["postingIds"]
+                if not isinstance(raw_ids, list):
+                    raise ValueError("postingIds must be a list.")
+                posting_ids = [str(pid).strip() for pid in raw_ids if str(pid or "").strip()]
+            elif "postingId" in payload:
+                pid = str(payload["postingId"] or "").strip()
+                posting_ids = [pid] if pid else []
+            else:
+                raise ValueError("Expected postingId or postingIds.")
+            if not posting_ids:
+                raise ValueError("At least one postingId is required.")
+            updated = self.server.store.mark_seen(posting_ids)
+            self._send_json(200, {"ok": True, "updated": updated})
+        except (ValueError, TypeError, json.JSONDecodeError) as error:
+            self._send_error_json(400, "Invalid request: " + str(error))
+        except (OSError, pymysql.MySQLError) as error:
+            self.log_error("Could not mark listings seen in MySQL: %s", error)
+            self._send_error_json(500, "Could not mark listing as seen: " + str(error))
 
     def _sync_craigslist(self):
         try:

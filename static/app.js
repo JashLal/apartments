@@ -36,8 +36,12 @@
     "Scam warning signs", "Missing info", "Notes",
   ];
   const DETAIL_LABELS = {
+    "Date updated": "Posting Last Updated",
+    "Date posted": "Posting Date",
+    "Date added": "Record Added (Internal)",
+    "Date Scraped": "Record Updated (Internal)",
     "Laundry (in-unit / on-site / none)": "Laundry",
-    "New this run (Y/N)": "New this run",
+    "New this run (Y/N)": "Record Reviewed",
     "Sq ft": "Square footage",
   };
   const TIMESTAMP_FIELDS = new Set(["Date added", "Date posted", "Date updated", "Date Scraped"]);
@@ -97,7 +101,6 @@
     errorDetail: document.getElementById("error-detail"),
     resultCount: document.getElementById("result-count"),
     databaseUpdated: document.getElementById("database-updated"),
-    autosaveNote: document.getElementById("autosave-note"),
     desktopStatusTabs: document.getElementById("desktop-status-tabs"),
     tzButtons: [...document.querySelectorAll("[data-tz-option]")],
     filterPanel: document.getElementById("filter-panel"),
@@ -411,7 +414,7 @@
       dateUpdated,
       availability: null,
       source: normalizeSource(raw.Source),
-      isNew: text(raw["New this run (Y/N)"]).toLowerCase() === "y",
+      isNew: !text(raw["Seen at"]) && savedStatus === "pending",
       hasContactEmail: !isMissing(raw["Contact email"]),
       savedStatus,
       draftStatus: savedStatus,
@@ -1376,9 +1379,6 @@
   }
 
   function renderSelection() {
-    if (elements.autosaveNote) {
-      elements.autosaveNote.textContent = state.saving ? "· Saving…" : "· Auto-saves";
-    }
     renderDesktopStatusTabs();
     const interestedCount = state.listings.filter((l) => l.savedStatus === "interested").length;
     if (elements.mobileInterestedCount) {
@@ -1401,6 +1401,7 @@
     if (listing.draftStatus === normalized) return;
     const previousStatus = listing.savedStatus;
     listing.draftStatus = normalized;
+    listing.isNew = false;
     renderAll();
     saveStatusChanges({
       label: isUndo ? `Restored to ${statusLabel(normalized)}` : `Marked as ${statusLabel(normalized)}`,
@@ -1792,7 +1793,7 @@
   function buildDetailItems(listing) {
     const knownFields = new Set(DETAIL_ORDER);
     const extraFields = Object.keys(listing.raw).filter((key) => (
-      !knownFields.has(key) && !["Title", "Status", "Interested", "Direct URL"].includes(key)
+      !knownFields.has(key) && !["Title", "Status", "Interested", "Direct URL", "Seen at"].includes(key)
     ));
     const fields = DETAIL_ORDER.filter((key) => (
       Object.prototype.hasOwnProperty.call(listing.raw, key)
@@ -1806,6 +1807,9 @@
       term.textContent = DETAIL_LABELS[key] || key;
       const description = document.createElement("dd");
       let shown = text(listing.raw[key]) || "—";
+      if (key === "New this run (Y/N)") {
+        shown = listing.isNew ? "No" : "Yes";
+      }
       if (key === "Source") {
         shown = sourceLabel(normalizeSource(listing.raw[key]));
       }
@@ -1820,11 +1824,41 @@
     return fragment;
   }
 
+  function markListingSeen(postingId, { rerender = false } = {}) {
+    const listing = state.listings.find((item) => item.id === postingId);
+    if (!listing || !listing.selectable || text(listing.raw["Seen at"])) return;
+    listing.isNew = false;
+    listing.raw["Seen at"] = new Date().toISOString();
+
+    // Immediately hide any visible "New" badge for this listing
+    [elements.body, elements.cardsShell].forEach((container) => {
+      if (!container) return;
+      container.querySelectorAll("[data-id]").forEach((node) => {
+        if (node.dataset.id !== postingId) return;
+        const badge = node.querySelector('[data-cell="new-badge"]');
+        if (badge) badge.hidden = true;
+      });
+    });
+
+    if (rerender) renderListings();
+
+    // Persist to MySQL in the background (no toast noise)
+    fetch("/api/seen", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ postingId }),
+      cache: "no-store",
+    }).catch(() => {
+      // Ignore transient network errors; next interaction retries.
+    });
+  }
+
   // -- Desktop Slide-Over Right Inspector Drawer ---------------------------
 
   function openInspector(postingId, tab = "details", replyEmail = null) {
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing) return;
+    markListingSeen(postingId);
     const changedListing = state.inspectorId !== postingId;
     state.inspectorId = postingId;
     state.inspectorTab = tab;
@@ -2084,6 +2118,7 @@
     }
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing) return;
+    markListingSeen(postingId);
     state.activeId = postingId;
     renderDialog(postingId);
     if (!elements.dialog.open) {
@@ -2100,6 +2135,7 @@
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing) return;
     if (!replyEmail && state.outreachSent.has(postingId)) return;
+    markListingSeen(postingId);
     state.quickSendId = postingId;
     state.quickSendReplyTo = replyEmail ? replyEmail.id : null;
     elements.quickSendTitle.textContent = replyEmail
@@ -2481,6 +2517,10 @@
       openOutreach(item.dataset.id);
       return;
     }
+    if (event.target.closest('[data-cell="link"]')) {
+      markListingSeen(item.dataset.id);
+      return;
+    }
     if (event.target.closest("a, button, input, label, select")) return;
     if (openOnContainerTap) openListing(item.dataset.id);
   }
@@ -2524,6 +2564,16 @@
   if (elements.inspectorOutreachBtn) {
     elements.inspectorOutreachBtn.addEventListener("click", () => {
       if (state.inspectorId) openInspector(state.inspectorId, "outreach");
+    });
+  }
+  if (elements.inspectorExtLink) {
+    elements.inspectorExtLink.addEventListener("click", () => {
+      if (state.inspectorId) markListingSeen(state.inspectorId);
+    });
+  }
+  if (elements.dialogLink) {
+    elements.dialogLink.addEventListener("click", () => {
+      if (state.activeId) markListingSeen(state.activeId);
     });
   }
   if (elements.inspectorComposeForm) {

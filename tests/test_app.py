@@ -70,6 +70,17 @@ class InMemoryStore:
             raise UnknownListingsError("Unknown posting ID(s): " + ", ".join(unknown))
         for posting_id, status in updates.items():
             self.rows[posting_id]["Status"] = status
+            if not self.rows[posting_id].get("Seen at"):
+                self.rows[posting_id]["Seen at"] = "2026-12-29T00:00:00+00:00"
+
+    def mark_seen(self, posting_ids):
+        changed = 0
+        for posting_id in posting_ids:
+            row = self.rows.get(posting_id)
+            if row and not row.get("Seen at"):
+                row["Seen at"] = "2026-12-29T00:00:00+00:00"
+                changed += 1
+        return changed
 
     def mark_unavailable(self, posting_ids):
         """Scraper-set unavailable status; mirrors the MySQL WHERE guard."""
@@ -138,6 +149,8 @@ class InMemoryStore:
         row = self.rows.get(posting_id)
         if row and row.get("Status") in {"pending", "interested", "uninterested"}:
             row["Status"] = "in progress"
+            if not row.get("Seen at"):
+                row["Seen at"] = "2026-12-29T00:00:00+00:00"
 
     def get_email(self, email_id):
         for row in self.emails:
@@ -549,6 +562,17 @@ class DashboardApiTests(AuthenticatedTestCase):
         with urlopen(self.base_url + "/api/health") as response:
             payload = json.load(response)
         self.assertEqual(payload, {"status": "ok"})
+
+    def test_mark_seen_is_idempotent(self):
+        body = json.dumps({"postingId": "2001"}).encode("utf-8")
+        with self.opener.open(self.request("/api/seen", body)) as response:
+            payload = json.load(response)
+        self.assertEqual(payload, {"ok": True, "updated": 1})
+        self.assertTrue(self.store.rows["2001"]["Seen at"])
+
+        with self.opener.open(self.request("/api/seen", body)) as response:
+            payload = json.load(response)
+        self.assertEqual(payload, {"ok": True, "updated": 0})
 
 
 class ZillowSyncApiTests(AuthenticatedTestCase):
