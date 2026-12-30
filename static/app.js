@@ -225,11 +225,20 @@
 
   let toastTimer;
 
-  function defaultOutreachBody(listing) {
-    let address = text(listing.raw.Address);
+  function listingAddressWithUnit(listing) {
+    const address = text(listing.raw.Address);
+    if (!address || isMissing(address)) return "";
     const unit = text(listing.raw["Unit number"]);
-    if (address && unit) address = `${address} — Unit ${unit}`;
-    if (!address) address = "[Address/Unit #]";
+    return unit && !isMissing(unit) ? `${address} — Unit ${unit}` : address;
+  }
+
+  function defaultOutreachSubject(listing) {
+    const where = listingAddressWithUnit(listing) || listing.title;
+    return where ? `Apartment inquiry — ${where}` : "Apartment inquiry";
+  }
+
+  function defaultOutreachBody(listing) {
+    const address = listingAddressWithUnit(listing) || "[Address]";
     const lease = text(listing.raw["Lease terms"]) || "[12-month]";
     return [
       "Hello,",
@@ -1926,8 +1935,7 @@
         ? "Confirm and send via Gmail. Sending marks this listing as In progress."
         : "No reply email was scraped — paste the landlord's address from the listing below.";
       elements.inspectorSendTo.value = text(listing.raw["Contact email"]);
-      elements.inspectorSendSubject.value = listing.title
-        ? `Apartment inquiry — ${listing.title}` : "Apartment inquiry";
+      elements.inspectorSendSubject.value = defaultOutreachSubject(listing);
       elements.inspectorSendBody.value = defaultOutreachBody(listing);
       elements.inspectorSendBody.placeholder = "Leave blank to send the default outreach message";
     }
@@ -2173,8 +2181,7 @@
       elements.quickSendBody.placeholder = "Leave blank to send the default reply";
     } else {
       elements.quickSendTo.value = text(listing.raw["Contact email"]);
-      elements.quickSendSubject.value = listing.title
-        ? `Apartment inquiry — ${listing.title}` : "Apartment inquiry";
+      elements.quickSendSubject.value = defaultOutreachSubject(listing);
       elements.quickSendBody.value = defaultOutreachBody(listing);
       elements.quickSendBody.placeholder = "Leave blank to send the default outreach message";
     }

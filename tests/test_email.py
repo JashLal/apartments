@@ -7,6 +7,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, build_opener, HTTPCookieProcessor, urlopen
 
 import auth
+import email_service
 import gmail
 from app import DashboardHandler, DashboardServer, EmailService
 from test_app import TEST_PASSWORD, InMemoryStore, listing
@@ -153,6 +154,35 @@ class GmailHelperTests(unittest.TestCase):
         self.assertEqual(transport.sync_query, "from:-me newer_than:1d")
 
 
+class DefaultDraftTests(unittest.TestCase):
+    def test_subject_and_body_use_address_and_omit_unstated_unit(self):
+        row = listing("3001", Title="Sunny studio", Address="555 Ellis St",
+                      **{"Unit number": "Not listed"})
+        self.assertEqual(email_service.default_subject(row),
+                         "Apartment inquiry — 555 Ellis St")
+        self.assertIn("renting 555 Ellis St.", email_service.default_body(row))
+        self.assertNotIn("Unit", email_service.default_body(row))
+
+    def test_subject_and_body_include_unit_when_stated(self):
+        row = listing("3002", Title="Sunny studio", Address="555 Ellis St",
+                      **{"Unit number": "4"})
+        self.assertEqual(email_service.default_subject(row),
+                         "Apartment inquiry — 555 Ellis St — Unit 4")
+        self.assertIn("renting 555 Ellis St — Unit 4.",
+                      email_service.default_body(row))
+
+    def test_subject_falls_back_to_title_then_plain(self):
+        self.assertEqual(email_service.default_subject(listing("3003", Title="Loft")),
+                         "Apartment inquiry — Loft")
+        self.assertEqual(email_service.default_subject(
+            listing("3004", Title="Loft", Address="Not listed")),
+            "Apartment inquiry — Loft")
+        self.assertEqual(email_service.default_subject(listing("3005", Title="")),
+                         "Apartment inquiry")
+        self.assertIn("[Address]",
+                      email_service.default_body(listing("3005", Title="")))
+
+
 class EmailOutreachTests(unittest.TestCase):
     def setUp(self):
         self.store = InMemoryStore([
@@ -282,7 +312,7 @@ class EmailOutreachTests(unittest.TestCase):
         email = result["email"]
         self.assertEqual(email["direction"], "outbound")
         self.assertEqual(email["to"], "landlord@example.com")
-        self.assertEqual(email["subject"], "Apartment inquiry — Sunny studio")
+        self.assertEqual(email["subject"], "Apartment inquiry — 555 Ellis St")
         self.assertIn("555 Ellis St", email["body"])
         self.assertIn("[12-month] lease", email["body"])
         self.assertIn("Jash Lal", email["body"])

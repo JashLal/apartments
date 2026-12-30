@@ -41,22 +41,38 @@ class EmailValidationError(ValueError):
     """The request payload is not a valid outreach request."""
 
 
+# Placeholder values the scrapers write when a posting doesn't state
+# something; treated as absent when composing outreach.
+MISSING_LISTING_VALUES = {"", "not listed", "n/a", "na", "unknown", "tbd", "-", "—"}
+
+
+def _listing_value(listing, key):
+    value = (listing.get(key) or "").strip()
+    return "" if value.lower() in MISSING_LISTING_VALUES else value
+
+
+def outreach_address(listing):
+    """Address with the unit appended only when the posting states one."""
+    address = _listing_value(listing, "Address")
+    if not address:
+        return ""
+    unit = _listing_value(listing, "Unit number")
+    if unit:
+        return "{} — Unit {}".format(address, unit)
+    return address
+
+
 def default_subject(listing):
-    title = (listing.get("Title") or "").strip()
-    if title:
-        return "Apartment inquiry — {}".format(title)
+    where = outreach_address(listing) or _listing_value(listing, "Title")
+    if where:
+        return "Apartment inquiry — {}".format(where)
     return "Apartment inquiry"
 
 
 def default_body(listing):
     """Prefilled outreach draft; address and lease terms come from the listing
     when available, everything else keeps its bracketed placeholder."""
-    address = (listing.get("Address") or "").strip()
-    unit = (listing.get("Unit number") or "").strip()
-    if address and unit:
-        address = "{} — Unit {}".format(address, unit)
-    if not address:
-        address = "[Address/Unit #]"
+    address = outreach_address(listing) or "[Address]"
     lease = (listing.get("Lease terms") or "").strip() or "[12-month]"
     return "\n".join([
         "Hello,",
