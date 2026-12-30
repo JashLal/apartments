@@ -1909,6 +1909,7 @@
     state.inspectorReplyTo = null;
     state.inspectorEmails = [];
     state.inspectorRequest += 1;
+    if (elements.inspectorDrawer) elements.inspectorDrawer.hidden = true;
     renderListings();
   }
 
