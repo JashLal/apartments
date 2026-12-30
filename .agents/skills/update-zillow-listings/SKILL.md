@@ -1,14 +1,15 @@
 ---
 name: update-zillow-listings
-description: Import Zillow rental-alert emails (rental-instant-updates@mail.zillow.com) into the MySQL dashboard as source=zillow listings. Use when the user asks to refresh, update, sync, or re-run Zillow listings.
+description: Import Zillow rental-alert emails (any sender at @mail.zillow.com) into the MySQL dashboard as source=zillow listings. Use when the user asks to refresh, update, sync, or re-run Zillow listings.
 ---
 
 # Update Zillow listings
 
 Import Zillow rental alerts by triggering the dashboard's Zillow sync
-endpoint, which searches Gmail for unprocessed
-`rental-instant-updates@mail.zillow.com` messages, parses each one (price,
-beds, baths, pet policy, address, listing URL), and upserts the listings
+endpoint, which searches Gmail for unprocessed messages from any sender
+at `@mail.zillow.com`, parses each one (price,
+beds, baths, pet policy, address, listing URL — every listing in a
+multi-listing digest email), and upserts the listings
 into MySQL with `source=zillow`. Paths below are relative to the repository
 root (`/home/jash/Development/apartments`). See `docs/zillow.md` for the
 email template and parsing rules.
@@ -58,7 +59,9 @@ On success you get JSON like:
  "inserted": 4, "updated": 0, "unparsed": 0, "deferred": 0}
 ```
 
-- `candidates` — unprocessed Zillow alert emails found (last 30 days).
+- `candidates` — unprocessed Zillow alert emails found (last 30 days, any
+  `@mail.zillow.com` sender). Digests count as one candidate but can
+  import many listings.
 - `inserted`/`updated` — new vs. existing Zillow listings upserted
   (posting ids are `zillow-<property id>`, e.g. `zillow-5Xj398`).
 - `unparsed` — alerts that did not match the known email template; these are

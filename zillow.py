@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Zillow rental-alert ingestion for the apartment dashboard.
 
-Parses "instant update" emails from rental-instant-updates@mail.zillow.com
-(one listing per email; see docs/zillow.md for the template research) into
-dashboard listing rows, and provides a sync service that polls Gmail for
-unprocessed alerts and upserts them into MySQL with source='zillow'.
+Parses rental-alert emails from any sender on Zillow's mail domain,
+@mail.zillow.com (instant updates and multi-listing digests; see
+docs/zillow.md for the template research) into dashboard listing rows,
+and provides a sync service that polls Gmail for unprocessed alerts and
+upserts them into MySQL with source='zillow'.
 
 The service reuses the outreach poller's privacy-safe primitives: searches
 return message ids only, and no content is fetched for ids already
@@ -21,11 +22,15 @@ from urllib.parse import parse_qs, urlsplit
 import gmail
 from gmail import extract_body, get_header, parse_internal_date
 
-ZILLOW_FROM_ADDRESS = "rental-instant-updates@mail.zillow.com"
+# Any address on Zillow's mail domain is an alert feed (instant updates,
+# saved-search digests, price-change alerts, ...), so match the domain.
+ZILLOW_FROM_DOMAIN = "@mail.zillow.com"
 # Bounded search window: the seen-ids table already makes re-running over the
 # window idempotent, so the window only needs to cover "the dashboard was
 # offline for a while" cases.
-ZILLOW_SEARCH_QUERY = "from:rental-instant-updates@mail.zillow.com newer_than:30d"
+ZILLOW_SEARCH_QUERY = "from:@mail.zillow.com newer_than:30d"
+# Width of zillow_seen.posting_id; a digest's joined ids are capped to it.
+ZILLOW_SEEN_POSTING_ID_MAX = 128
 # Cap the number of messages fetched per pass so one pass stays well inside
 # Gmail's per-minute quota; the remainder is picked up on the next pass.
 MAX_CANDIDATES_PER_SYNC = 50
@@ -48,6 +53,19 @@ SPEC_LINE_RE = re.compile(r"\d+\s*bd\s*\|", re.IGNORECASE)
 # Trailing ", <city>, <state>" on the address line (", San Francisco, CA").
 CITY_STATE_RE = re.compile(r",\s*[^,]+\s*,\s*[A-Za-z]{2}\s*$")
 PROPERTY_ID_RE = re.compile(r"[A-Za-z0-9]{2,32}")
+# Sender domain of a From header, e.g. "Zillow <updates@mail.zillow.com>".
+SENDER_DOMAIN_RE = re.compile(r"@([a-z0-9.-]+)>?\s*$")
+
+
+def sender_is_zillow(message):
+    """True when the message's From address is on Zillow's mail domain.
+
+    The sync search already restricts results to the domain; this keeps
+    ingestion safe even if the query is ever loosened.
+    """
+    from_header = str(get_header(message, "From") or "").strip().lower()
+    match = SENDER_DOMAIN_RE.search(from_header)
+    return bool(match) and "@" + match.group(1) == ZILLOW_FROM_DOMAIN
 
 
 def _utc_now_isoformat():
@@ -88,12 +106,22 @@ def extract_listing_url(link):
 
 
 def _property_id(url):
-    """Zillow property id from the URL path (e.g. .../950-franklin-street/5Xj398/)."""
+    """Zillow property id from the URL path (e.g. .../950-franklin-street/5Xj398/).
+
+    Email-notification routing URLs carry the property as a
+    ".../zpid_target/2076932942_zpid/<token>" segment, so any segment
+    ending in _zpid is preferred over the trailing segment.
+    """
     try:
         path = urlsplit(url).path if url else ""
     except ValueError:
         return ""
     segments = [segment for segment in path.split("/") if segment]
+    for segment in segments:
+        if segment.lower().endswith("_zpid"):
+            candidate = segment[: -len("_zpid")]
+            if PROPERTY_ID_RE.fullmatch(candidate):
+                return candidate
     if not segments:
         return ""
     segment = segments[-1]
@@ -132,7 +160,12 @@ def _address_line(body, view_position):
 
 
 def _spec_facts(body):
-    """Bedrooms/bathrooms/sqft/pets from the "1 bd | 1 ba | 833 sqft | Pets" line."""
+    """Bedrooms/bathrooms/sqft/pets from the "1 bd | 1 ba | 833 sqft | Pets" line.
+
+    The recommendations template also carries a preview line shaped like
+    "458 Day St 1 bd | 1 ba | -- sqft"; spec-shaped lines that do not parse
+    as beds/baths are skipped in favor of the real spec line.
+    """
     for line in body.splitlines():
         stripped = line.strip()
         if not SPEC_LINE_RE.search(stripped):
@@ -141,7 +174,7 @@ def _spec_facts(body):
         beds = BEDS_RE.match(parts[0])
         baths = BATHS_RE.match(parts[1]) if len(parts) > 1 else None
         if not beds or not baths:
-            return None
+            continue
         facts = {
             "bedrooms": beds.group("beds"),
             "bathrooms": baths.group("baths"),
@@ -161,38 +194,27 @@ def _spec_facts(body):
     return None
 
 
-def parse_zillow_email(subject, body):
-    """Parse one alert email into listing fields, or None when unrecognized.
+def _parse_listing_block(block, link):
+    """One listing block -> row, or None when the block is unrecognized.
 
-    Expected body shape (docs/zillow.md):
-
-        This home has been listed for rent at $4,300 per month
-        ------------------------------------------------------------
-        For rent. NEW.
-
-        $4,300/mo                       (optionally "| Total monthly price")
-        1 bd | 1 ba | 833 sqft | Pets   (sqft may be "--"; pets may be absent)
-        950 Franklin St APT 59, San Francisco, CA
-
-        View this listing -
-        https://click.mail.zillow.com/...?target=<encoded zillow.com URL>
+    A block is the text between the previous "View this listing" link and
+    this one; it carries this listing's price line, spec line, and address
+    line (immediately before the link).
     """
-    body = str(body or "")
-    price_match = PRICE_LINE_RE.search(body)
-    view_match = VIEW_LINK_RE.search(body)
-    if price_match is None or view_match is None:
+    price_match = PRICE_LINE_RE.search(block)
+    if price_match is None:
         return None
 
     price = _normalize_number(price_match.group("price"))
     if not price.isdigit():
         return None
 
-    facts = _spec_facts(body)
-    address = _address_line(body, view_match.start())
+    facts = _spec_facts(block)
+    address = _address_line(block, len(block))
     if facts is None or not address:
         return None
 
-    url = extract_listing_url(view_match.group("url"))
+    url = extract_listing_url(link)
     street = CITY_STATE_RE.sub("", address).strip() or address
     property_id = _property_id(url)
     posting_id = property_id and "zillow-" + property_id
@@ -216,23 +238,67 @@ def parse_zillow_email(subject, body):
     }
 
 
+def parse_zillow_email_listings(subject, body):
+    """Parse every listing in an alert email into rows.
+
+    Instant-update emails carry one listing; digest emails carry many.
+    Each "View this listing" link ends one listing block, so the body is
+    split on those links and each block is parsed independently. Returns a
+    list (empty when no block matches the known template).
+    """
+    body = str(body or "")
+    rows = []
+    block_start = 0
+    for view_match in VIEW_LINK_RE.finditer(body):
+        block = body[block_start:view_match.start()]
+        row = _parse_listing_block(block, view_match.group("url"))
+        if row is not None:
+            rows.append(row)
+        block_start = view_match.end()
+    return rows
+
+
+def parse_zillow_email(subject, body):
+    """The first listing in an alert email, or None when unrecognized.
+
+    Expected body shape (docs/zillow.md):
+
+        This home has been listed for rent at $4,300 per month
+        ------------------------------------------------------------
+        For rent. NEW.
+
+        $4,300/mo                       (optionally "| Total monthly price")
+        1 bd | 1 ba | 833 sqft | Pets   (sqft may be "--"; pets may be absent)
+        950 Franklin St APT 59, San Francisco, CA
+
+        View this listing -
+        https://click.mail.zillow.com/...?target=<encoded zillow.com URL>
+    """
+    rows = parse_zillow_email_listings(subject, body)
+    return rows[0] if rows else None
+
+
 def parse_zillow_message(message):
-    """One full Gmail message dict -> listing row (with dates), or None."""
-    row = parse_zillow_email(
+    """One full Gmail message dict -> listing rows (with dates); may be [].
+
+    Messages from senders outside Zillow's mail domain yield no rows.
+    """
+    if not sender_is_zillow(message):
+        return []
+    rows = parse_zillow_email_listings(
         get_header(message, "Subject"), extract_body(message.get("payload"))
     )
-    if row is None:
-        return None
     internal_date = parse_internal_date(message)
     if internal_date is not None:
-        # Full UTC timestamp (not date-only): the email's arrival instant is
-        # the listing's "first seen" time, and it sorts/dedupes precisely.
-        row["Date added"] = internal_date.isoformat()
-        row["Date posted"] = row["Date added"]
-        # Zillow alerts carry no "last updated" time; default to the date
-        # the post was added (the alert's arrival instant).
-        row["Date updated"] = row["Date added"]
-    return row
+        for row in rows:
+            # Full UTC timestamp (not date-only): the email's arrival instant is
+            # the listing's "first seen" time, and it sorts/dedupes precisely.
+            row["Date added"] = internal_date.isoformat()
+            row["Date posted"] = row["Date added"]
+            # Zillow alerts carry no "last updated" time; default to the date
+            # the post was added (the alert's arrival instant).
+            row["Date updated"] = row["Date added"]
+    return rows
 
 
 class ZillowService:
@@ -257,7 +323,7 @@ class ZillowService:
         return {
             "ok": True,
             "gmailConfigured": self.transport is not None,
-            "fromAddress": ZILLOW_FROM_ADDRESS,
+            "fromDomain": ZILLOW_FROM_DOMAIN,
             "pollSeconds": self.poll_seconds,
             **self._sync_status,
         }
@@ -277,20 +343,21 @@ class ZillowService:
 
         processed = 0
         unparsed = 0
-        parsed = []  # (gmail_message_id, row)
+        parsed = []  # (gmail_message_id, row); digests contribute many rows
         for gmail_message_id in candidates:
             if processed >= MAX_CANDIDATES_PER_SYNC:
                 break
             processed += 1
             message = self.transport.get_message(gmail_message_id)
-            row = parse_zillow_message(message)
-            if row is None:
-                # Template not recognized: mark seen so this message is not
-                # refetched on every pass, but surface it in the counts.
+            rows = parse_zillow_message(message)
+            if not rows:
+                # No listing block recognized (template change, or a sender
+                # outside Zillow's mail domain): mark seen so this message is
+                # not refetched on every pass, but surface it in the counts.
                 self.store.mark_zillow_message_seen(gmail_message_id)
                 unparsed += 1
                 continue
-            parsed.append((gmail_message_id, row))
+            parsed.extend((gmail_message_id, row) for row in rows)
 
         # Several alerts can describe the same property (price changes,
         # re-alerts); keep the newest one per posting id so the single
@@ -307,10 +374,17 @@ class ZillowService:
             result = self.store.bulk_upsert([row for _id, row in newest.values()])
             inserted = result["inserted"]
             updated = result["updated"]
+            posting_ids_by_message = {}
             for gmail_message_id, row in parsed:
-                # Every processed alert is done, including superseded ones.
+                # Every processed alert is done, including superseded ones
+                # and the sibling listings of a digest.
+                posting_ids_by_message.setdefault(gmail_message_id, []).append(
+                    row["Posting ID"]
+                )
+            for gmail_message_id, posting_ids in posting_ids_by_message.items():
+                joined = ",".join(posting_ids)
                 self.store.mark_zillow_message_seen(
-                    gmail_message_id, row["Posting ID"]
+                    gmail_message_id, joined[:ZILLOW_SEEN_POSTING_ID_MAX]
                 )
         self.store.prune_zillow_seen()
 

@@ -5,7 +5,12 @@ from datetime import datetime, timezone
 
 import gmail
 import zillow
-from zillow import ZillowService, parse_zillow_email, parse_zillow_message
+from zillow import (
+    ZillowService,
+    parse_zillow_email,
+    parse_zillow_email_listings,
+    parse_zillow_message,
+)
 
 
 # Captured (lightly trimmed) from a real alert email in the mailbox.
@@ -41,12 +46,20 @@ Seattle, WA 98101
 """
 
 
-def fake_message(body, internal_date="1798464316000", subject="New Rental Match"):
+def fake_message(
+    body,
+    internal_date="1798464316000",
+    subject="New Rental Match",
+    from_header="Zillow <rental-instant-updates@mail.zillow.com>",
+):
     return {
         "snippet": body[:80],
         "internalDate": internal_date,
         "payload": {
-            "headers": [{"name": "Subject", "value": subject}],
+            "headers": [
+                {"name": "Subject", "value": subject},
+                {"name": "From", "value": from_header},
+            ],
             "mimeType": "text/plain",
             "body": {
                 "data": _encode(body),
@@ -73,6 +86,62 @@ class FakeTransport:
 
     def get_message(self, message_id, headers=None):
         return self.messages[message_id]
+
+
+def _listing_block(price, spec, address, property_id):
+    """One digest listing block: price/spec/address lines + view link."""
+    from urllib.parse import quote
+
+    target = quote(
+        "https://www.zillow.com/apartments/san-francisco-ca/{}/".format(property_id),
+        safe="",
+    )
+    return (
+        "${price}/mo\n{spec}\n{address}, San Francisco, CA\n\n"
+        "View this listing -\nhttps://click.mail.zillow.com/x?target={target}\n"
+    ).format(price=price, spec=spec, address=address, target=target)
+
+
+DIGEST_BODY = (
+    "New rentals in 'For Rent in San Francisco'\n"
+    "============================================================\n"
+    + _listing_block("4,300", "1 bd | 1 ba | 833 sqft | Pets", "950 Franklin St APT 59", "5Xj398")
+    + "------------------------------------------------------------\n"
+    + _listing_block("2,987", "0 bd | 1 ba | 456 sqft | No pets", "639 Geary St APT 305", "5XjRSd")
+    + "------------------------------------------------------------\n"
+    + _listing_block("4,401", "2 bd | 2 ba | 1100 sqft", "1222 Harrison St #2528", "CkHnq4")
+)
+
+
+# Captured (lightly trimmed) from a real recommendations@mail.zillow.com
+# alert: same listing block, but with a preview line ("458 Day St 1 bd |
+# 1 ba | -- sqft") above that must not be mistaken for the spec line.
+RECS_BODY = """
+Brand new rental listing alert! 458 Day St, San Francisco, CA 94131
+
+458 Day St 1 bd | 1 ba | -- sqft
+
+============================================================
+
+This brand-new listing is similar to homes for rent you've recently looked at.
+
+------------------------------------------------------------
+For rent. NEW.
+
+$3,995/mo
+1 bd | 1 ba | -- sqft
+
+458 Day St, San Francisco, CA
+
+View this listing -
+https://click.mail.zillow.com/x?target=https%3A%2F%2Fwww.zillow.com%2Fhomedetails%2F2131880585_zpid%2F
+
+------------------------------
+
+Zillow, Inc.
+1301 Second Avenue, Floor 36
+Seattle, WA 98101
+"""
 
 
 class FakeStore:
@@ -179,6 +248,67 @@ class ParseTests(unittest.TestCase):
         self.assertRegex(row["Posting ID"], r"^zillow-[0-9a-f]{12}$")
         self.assertEqual(row["Address"], "950 Franklin St APT 59")
 
+    def test_parses_every_listing_in_a_digest(self):
+        rows = parse_zillow_email_listings("digest", DIGEST_BODY)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["Posting ID"], "zillow-5Xj398")
+        self.assertEqual(rows[0]["Base rent"], "4300")
+        self.assertEqual(rows[0]["Pet policy"], "Pets")
+        self.assertEqual(rows[1]["Posting ID"], "zillow-5XjRSd")
+        self.assertEqual(rows[1]["Bedrooms"], "0")
+        self.assertEqual(rows[1]["Pet policy"], "No pets")
+        self.assertEqual(rows[2]["Posting ID"], "zillow-CkHnq4")
+        self.assertEqual(rows[2]["Sq ft"], "1100")
+        self.assertEqual(rows[2]["Pet policy"], "")
+        self.assertEqual(
+            rows[1]["Direct URL"],
+            "https://www.zillow.com/apartments/san-francisco-ca/5XjRSd/",
+        )
+
+    def test_parse_zillow_email_returns_first_listing_of_a_digest(self):
+        row = parse_zillow_email("digest", DIGEST_BODY)
+        self.assertEqual(row["Posting ID"], "zillow-5Xj398")
+
+    def test_parses_recommendations_template_with_preview_line(self):
+        row = parse_zillow_email(
+            "New listing for rent in San Francisco for $3,995/mo", RECS_BODY
+        )
+        self.assertEqual(row, {
+            "Posting ID": "zillow-2131880585",
+            "Title": "458 Day St",
+            "Address": "458 Day St",
+            "Bedrooms": "1",
+            "Bathrooms": "1",
+            "Sq ft": "",
+            "Base rent": "3995",
+            "Total monthly rent": "3995",
+            "Pet policy": "",
+            "Direct URL": "https://www.zillow.com/homedetails/2131880585_zpid/",
+            "Source": "zillow",
+        })
+
+    def test_email_routing_urls_yield_zpid_posting_id(self):
+        # Instant-update and digest links sometimes point at Zillow's email
+        # routing URLs (.../zpid_target/<id>_zpid/<token>) instead of the
+        # canonical homedetails page; both must yield the same posting id
+        # as the homedetails URL.
+        from urllib.parse import quote
+
+        cases = (
+            ("https://www.zillow.com/routing/email/property-notifications/zpid_target/467295068_zpid/X1-SSdq0hq5leokrg1000000000_5f90w_sse/", "zillow-467295068"),
+            ("https://www.zillow.com/attr/email/property-notifications/zpid_target/2076932942_zpid/X1-SSdq0hq5leokrg1000000000_5f90w_sse/", "zillow-2076932942"),
+            ("https://www.zillow.com/homedetails/467295068_zpid/", "zillow-467295068"),
+        )
+        for routing, expected_id in cases:
+            body = REAL_BODY.replace(
+                "https://click.mail.zillow.com/f/a/4YN3E2SQxzXpXG8hEEeN3w~~/AAAAARA~/d4lbxR6N4GdUXJPCUEKqitMBqGaEahjCiafGg2HbyIkLcAWvv6wMxnadgpks8l72JOBf1Oo5FnKnXVdctY2ZSw~~?target=https%3A%2F%2Fwww.zillow.com%2Fapartments%2Fsan-francisco-ca%2F950-franklin-street%2F5Xj398%2F%3Fz%26rtoken%3Dafe1fb5a-079f-4cdd-baf7-dd911d4679b9%257EX1-ZUplrai7zk9y4p_7dhgy%26utm_campaign%3Demo-instantsavedsearch-rental",
+                "https://click.mail.zillow.com/x?target=" + quote(routing, safe=""),
+            )
+            row = parse_zillow_email("subject", body)
+            self.assertEqual(row["Posting ID"], expected_id)
+            self.assertEqual(row["Direct URL"], routing)
+            self.assertEqual(row["Address"], "950 Franklin St APT 59")
+
     def test_unrecognized_bodies_return_none(self):
         self.assertIsNone(parse_zillow_email("hello", "just some text\nno listing here\n"))
         self.assertIsNone(parse_zillow_email("hello", ""))
@@ -197,14 +327,31 @@ class ParseTests(unittest.TestCase):
 class MessageTests(unittest.TestCase):
     def test_parse_message_adds_dates(self):
         message = fake_message(REAL_BODY)
-        row = parse_zillow_message(message)
-        self.assertEqual(row["Date added"], "2026-12-28T13:25:16+00:00")
-        self.assertEqual(row["Date posted"], "2026-12-28T13:25:16+00:00")
+        rows = parse_zillow_message(message)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Date added"], "2026-12-28T13:25:16+00:00")
+        self.assertEqual(rows[0]["Date posted"], "2026-12-28T13:25:16+00:00")
 
     def test_parse_message_without_internal_date(self):
         message = fake_message(REAL_BODY, internal_date="")
-        row = parse_zillow_message(message)
-        self.assertNotIn("Date added", row)
+        rows = parse_zillow_message(message)
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("Date added", rows[0])
+
+    def test_parse_message_rejects_senders_outside_zillow_domain(self):
+        for from_header in (
+            "Zillow <updates@zillow.com>",
+            "Someone <rental-instant-updates@mail.zillow.com@example.org>",
+            "",
+        ):
+            message = fake_message(REAL_BODY, from_header=from_header)
+            self.assertEqual(parse_zillow_message(message), [], from_header)
+
+    def test_parse_message_accepts_any_zillow_mail_domain_sender(self):
+        message = fake_message(
+            REAL_BODY, from_header="Zillow <saved-search-digest@mail.zillow.com>"
+        )
+        self.assertEqual(len(parse_zillow_message(message)), 1)
 
 
 class ZillowServiceTests(unittest.TestCase):
@@ -257,6 +404,21 @@ class ZillowServiceTests(unittest.TestCase):
         # Both alerts are done, including the superseded one.
         self.assertEqual(set(self.store.zillow_seen), {"msg-new", "msg-old"})
 
+    def test_sync_imports_every_listing_from_a_digest(self):
+        self.transport.messages = {"msg-digest": fake_message(DIGEST_BODY, subject="digest")}
+        result = self.service.sync()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["candidates"], 1)
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(result["imported"], 3)
+        self.assertEqual(result["inserted"], 3)
+        self.assertEqual(len(self.store.rows), 3)
+        self.assertEqual(self.store.rows["zillow-5XjRSd"]["Base rent"], "2987")
+        self.assertEqual(
+            self.store.zillow_seen["msg-digest"],
+            "zillow-5Xj398,zillow-5XjRSd,zillow-CkHnq4",
+        )
+
     def test_sync_marks_unparseable_messages_seen(self):
         self.transport.messages = {
             "msg-1": fake_message(REAL_BODY),
@@ -266,6 +428,16 @@ class ZillowServiceTests(unittest.TestCase):
         self.assertEqual(result["unparsed"], 1)
         self.assertEqual(result["inserted"], 1)
         self.assertEqual(set(self.store.zillow_seen), {"msg-1", "msg-bad"})
+
+    def test_sync_ignores_messages_from_senders_outside_zillow_domain(self):
+        self.transport.messages = {
+            "msg-1": fake_message(REAL_BODY),
+            "msg-other": fake_message(REAL_BODY, from_header="Spam <deals@example.org>"),
+        }
+        result = self.service.sync()
+        self.assertEqual(result["unparsed"], 1)
+        self.assertEqual(result["inserted"], 1)
+        self.assertEqual(self.store.zillow_seen["msg-other"], "")
 
     def test_outreach_poller_seen_ids_do_not_suppress_ingestion(self):
         # The outreach poller marks unmatchable mail (including Zillow
@@ -286,7 +458,13 @@ class ZillowServiceTests(unittest.TestCase):
         payload = self.service.status_payload()
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["gmailConfigured"])
-        self.assertEqual(payload["fromAddress"], zillow.ZILLOW_FROM_ADDRESS)
+        self.assertEqual(payload["fromDomain"], zillow.ZILLOW_FROM_DOMAIN)
+
+    def test_sync_searches_the_zillow_mail_domain(self):
+        self.transport.messages = {"msg-1": fake_message(REAL_BODY)}
+        self.service.sync()
+        self.assertEqual(self.transport.searches, [zillow.ZILLOW_SEARCH_QUERY])
+        self.assertIn("from:@mail.zillow.com", zillow.ZILLOW_SEARCH_QUERY)
 
 
 if __name__ == "__main__":

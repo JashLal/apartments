@@ -161,9 +161,10 @@ on demand for testing (log in first).
   statuses are owned by the dashboard and preserved. Status via
   `GET /api/craigslist/status`, manual run via `POST /api/craigslist/sync`.
 - **Zillow ingestion** (optional, `docs/zillow.md`): rental-alert emails
-  from `rental-instant-updates@mail.zillow.com` are parsed into listings
-  with `source=zillow` — background poll (`GMAIL_ZILLOW_POLL_SECONDS`) or
-  `POST /api/zillow/sync`.
+  from any sender at `@mail.zillow.com` — one-listing instant updates and
+  multi-listing digests — are parsed into listings with `source=zillow`
+  (every listing in an email is imported); background poll
+  (`GMAIL_ZILLOW_POLL_SECONDS`) or `POST /api/zillow/sync`.
 - Sort by date added, availability date, or square footage, in either direction.
 - Filter by one or more workflow statuses, source (Craigslist or Zillow), tier, neighborhood, base rent, and total monthly rent. A text search is also included.
 - Per-listing status dropdowns with every workflow status (Pending, Interested, In progress, Unavailable, Uninterested), color-coded to match.

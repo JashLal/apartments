@@ -1,11 +1,15 @@
 # Zillow listing ingestion
 
-The dashboard ingests Zillow "instant update" rental alerts
-(`rental-instant-updates@mail.zillow.com`) as listings, alongside the
-Craigslist scraper. Each alert contains exactly one listing.
+The dashboard ingests Zillow rental-alert emails from any sender on
+Zillow's mail domain, `@mail.zillow.com` (instant updates, saved-search
+digests, price-change alerts), as listings, alongside the Craigslist
+scraper. An email may contain one listing or many; every listing block is
+parsed and imported.
 
 ## Email template (researched 2026-12-28)
 
+One listing block (instant-update emails contain exactly one; digest
+emails repeat the block, separated by divider lines):
 ```
 Subject: New Rental Match at $4300/mo in 'For Rent in San Francisco'
          (or: "980 Bush St APT 402 just listed in '...'")
@@ -28,6 +32,11 @@ parameters dropped). The Zillow property id in the URL path
 (e.g. `5Xj398`) becomes the posting id (`zillow-5Xj398`), which keeps
 ingestion idempotent.
 
+The `recommendations@mail.zillow.com` feed uses the same listing block
+but adds a preview line above it ("458 Day St 1 bd | 1 ba | -- sqft");
+spec-shaped lines that do not parse as `N bd | N ba` are skipped in favor
+of the real spec line.
+
 ## Parsing rules
 
 | Email field      | Listing column(s)                                   |
@@ -41,9 +50,10 @@ ingestion idempotent.
 | Alert date       | `Date added` + `Date posted`                        |
 | Decoded link     | `Direct URL`                                        |
 
-All other columns are left blank. Unparseable emails (Zillow changes the
-template) are skipped, logged in the sync result as `unparsed`, and marked
-seen so they are not refetched.
+All other columns are left blank. Emails from senders outside
+`@mail.zillow.com` and unparseable bodies (Zillow changes the template)
+are skipped, logged in the sync result as `unparsed`, and marked seen so
+they are not refetched.
 
 ## Source tracking
 
@@ -62,14 +72,16 @@ its favicon (`static/favicons/`) and offers a multi-select source filter.
 - **Status**: `GET /api/zillow/sync`.
 
 Quota-safe like the outreach poller: searches return message ids only, and
-processed alert ids are recorded in a dedicated `zillow_seen` table. The
+processed alert ids are recorded in a dedicated `zillow_seen` table (a
+digest's message id is recorded once, with its posting ids joined). The
 outreach poller's `email_seen` table is deliberately *not* consulted for
 skip decisions: it also contains Zillow alerts (marked seen as unmatchable
 personal mail), which would otherwise suppress their ingestion. Each pass
-fetches at most 50 messages. Repeated alerts
-for the same property (price changes) are deduplicated to the newest alert
-per posting id before the single upsert.
+fetches at most 50 messages (a digest's many listings still count as one
+message). Repeated alerts for the same property (price changes) — across
+or within emails — are deduplicated to the newest alert per posting id
+before the single upsert.
 
 The search window is the last 30 days
-(`from:rental-instant-updates@mail.zillow.com newer_than:30d`); the window
-is reset-safe because processed ids are persisted.
+(`from:@mail.zillow.com newer_than:30d`); the window is reset-safe because
+processed ids are persisted.
