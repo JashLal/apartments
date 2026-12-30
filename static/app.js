@@ -53,15 +53,35 @@
   const DEFAULT_OUTREACH_CC = "nguyen.jenie@gmail.com";
   const FILTER_COOKIE_NAME = "apartment-filters";
   const FILTER_COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
+  const LAST_OPENED_STORAGE_KEY = "apartments.lastOpenedId";
   const WIDE_DETAILS = new Set([
     "Building amenities", "Possible repost", "Scam warning signs", "Missing info", "Notes",
   ]);
+
+  function readLastOpenedId() {
+    try {
+      const value = window.sessionStorage.getItem(LAST_OPENED_STORAGE_KEY);
+      return value || null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function writeLastOpenedId(postingId) {
+    try {
+      if (postingId) window.sessionStorage.setItem(LAST_OPENED_STORAGE_KEY, postingId);
+      else window.sessionStorage.removeItem(LAST_OPENED_STORAGE_KEY);
+    } catch (_error) {
+      // Ignore storage errors in restricted browsing modes.
+    }
+  }
 
   const state = {
     listings: [],
     visibleListings: [],
     activeId: null,
     inspectorId: null,
+    lastOpenedId: readLastOpenedId(),
     inspectorTab: "details",
     inspectorReplyTo: null,
     inspectorSending: false,
@@ -896,11 +916,16 @@
     const fragment = elements.rowTemplate.content.cloneNode(true);
     const row = fragment.querySelector("tr");
     row.dataset.id = listing.id;
+    const isLastOpened = state.lastOpenedId === listing.id;
     row.classList.toggle("is-interested", listing.savedStatus === "interested");
+    row.classList.toggle("is-last-opened", isLastOpened);
     row.classList.toggle("is-selected", state.inspectorId === listing.id);
     row.classList.toggle("has-pending", listing.draftStatus !== listing.savedStatus);
 
     configureStatusSelect(fragment.querySelector('[data-action="status"]'), listing);
+
+    const lastOpenedBadge = fragment.querySelector('[data-cell="last-opened-badge"]');
+    if (lastOpenedBadge) lastOpenedBadge.hidden = !isLastOpened;
 
     const newBadge = fragment.querySelector('[data-cell="new-badge"]');
     newBadge.hidden = !listing.isNew;
@@ -967,8 +992,10 @@
   function createCard(listing) {
     const fragment = elements.cardTemplate.content.cloneNode(true);
     const card = fragment.querySelector(".listing-card");
+    const isLastOpened = state.lastOpenedId === listing.id;
     card.dataset.id = listing.id;
     card.classList.toggle("is-interested", listing.savedStatus === "interested");
+    card.classList.toggle("is-last-opened", isLastOpened);
     card.classList.toggle("has-pending", listing.draftStatus !== listing.savedStatus);
 
     const totalOrBase = listing.totalRent !== null ? listing.totalRent : listing.baseRent;
@@ -993,6 +1020,8 @@
     tierEl.textContent = tierText;
     tierEl.classList.toggle("is-ranked", /^Tier\s+\d+$/i.test(tierText));
 
+    const lastOpenedBadge = fragment.querySelector('[data-cell="last-opened-badge"]');
+    if (lastOpenedBadge) lastOpenedBadge.hidden = !isLastOpened;
     fragment.querySelector('[data-cell="new-badge"]').hidden = !listing.isNew;
 
     const sourceBadge = fragment.querySelector('[data-cell="source-badge"]');
@@ -1438,6 +1467,9 @@
     const previousStatus = listing.savedStatus;
     listing.draftStatus = normalized;
     listing.isNew = false;
+    if (state.lastOpenedId === postingId && normalized !== "pending") {
+      setLastOpened(null);
+    }
     renderAll();
     saveStatusChanges({
       label: isUndo ? `Restored to ${statusLabel(normalized)}` : `Marked as ${statusLabel(normalized)}`,
@@ -1860,6 +1892,23 @@
     return fragment;
   }
 
+  function setLastOpened(postingId) {
+    const nextId = postingId || null;
+    if (state.lastOpenedId === nextId) return;
+    state.lastOpenedId = nextId;
+    writeLastOpenedId(nextId);
+
+    [elements.body, elements.cardsShell].forEach((container) => {
+      if (!container) return;
+      container.querySelectorAll("[data-id]").forEach((node) => {
+        const active = Boolean(nextId) && node.dataset.id === nextId;
+        node.classList.toggle("is-last-opened", active);
+        const badge = node.querySelector('[data-cell="last-opened-badge"]');
+        if (badge) badge.hidden = !active;
+      });
+    });
+  }
+
   function markListingSeen(postingId, { rerender = false } = {}) {
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing || !listing.selectable || text(listing.raw["Seen at"])) return;
@@ -2155,6 +2204,7 @@
     const listing = state.listings.find((item) => item.id === postingId);
     if (!listing) return;
     markListingSeen(postingId);
+    setLastOpened(postingId);
     state.activeId = postingId;
     renderDialog(postingId);
     if (!elements.dialog.open) {
@@ -2554,6 +2604,7 @@
     }
     if (event.target.closest('[data-cell="link"]')) {
       markListingSeen(item.dataset.id);
+      setLastOpened(item.dataset.id);
       return;
     }
     if (event.target.closest("a, button, input, label, select")) return;
@@ -2603,12 +2654,18 @@
   }
   if (elements.inspectorExtLink) {
     elements.inspectorExtLink.addEventListener("click", () => {
-      if (state.inspectorId) markListingSeen(state.inspectorId);
+      if (state.inspectorId) {
+        markListingSeen(state.inspectorId);
+        setLastOpened(state.inspectorId);
+      }
     });
   }
   if (elements.dialogLink) {
     elements.dialogLink.addEventListener("click", () => {
-      if (state.activeId) markListingSeen(state.activeId);
+      if (state.activeId) {
+        markListingSeen(state.activeId);
+        setLastOpened(state.activeId);
+      }
     });
   }
   if (elements.inspectorComposeForm) {

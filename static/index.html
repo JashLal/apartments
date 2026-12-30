@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Sort, filter, and shortlist apartment listings.">
-  <title>Apartment Shortlist</title>
+  <title>Apartment Hunt</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <script src="/app.js" defer></script>
@@ -19,11 +19,11 @@
           </svg>
         </div>
         <div class="desktop-brand-copy">
-          <h1 class="brand-title">Apartment Shortlist</h1>
+          <h1 class="brand-title">Apartment Hunt</h1>
         </div>
         <div class="mobile-brand-copy">
           <div class="mobile-brand-title-row">
-            <span class="mobile-brand-title">Shortlist</span>
+            <span class="mobile-brand-title">Apartment Hunt</span>
             <span class="mobile-interested-pill" id="mobile-interested-count">0 interested</span>
           </div>
           <p class="mobile-header-meta" id="mobile-header-meta">Loading listings…</p>
@@ -459,6 +459,7 @@
           </p>
         </div>
         <div class="card-top-badges">
+          <span class="last-opened-badge" data-cell="last-opened-badge" hidden>Just opened</span>
           <span class="new-badge" data-cell="new-badge" hidden>New</span>
           <span class="card-source-badge" data-cell="source-badge"></span>
         </div>
@@ -507,6 +508,7 @@
       </td>
       <td class="apartment-cell">
         <div class="row-title-line">
+          <span class="last-opened-badge" data-cell="last-opened-badge" hidden>Just opened</span>
           <span class="new-badge" data-cell="new-badge" hidden>New</span>
           <button class="title-button" type="button" data-action="details"></button>
         </div>
