@@ -237,9 +237,17 @@
     return where ? `Apartment inquiry — ${where}` : "Apartment inquiry";
   }
 
+  function normalizeLeaseTerms(value) {
+    if (isMissing(value)) return "12-month";
+    return text(value)
+      .replace(/\s*(?:lease|terms?|minimum|agreement)\s*$/i, "")
+      .replace(/\s+/g, " ")
+      .trim() || "12-month";
+  }
+
   function defaultOutreachBody(listing) {
     const address = listingAddressWithUnit(listing) || "[Address]";
-    const lease = text(listing.raw["Lease terms"]) || "[12-month]";
+    const lease = normalizeLeaseTerms(listing.raw["Lease terms"]);
     return [
       "Hello,",
       "",
