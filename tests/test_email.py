@@ -352,7 +352,7 @@ class EmailOutreachTests(unittest.TestCase):
         self.assertEqual(self.store.rows["2001"]["Status"], "in progress")
         with self.opener.open(self.base_url + "/api/emails/outreach") as response:
             status = json.load(response)
-        self.assertEqual(status, {"ok": True, "postingIds": ["2001"]})
+        self.assertEqual(status, {"ok": True, "postingIds": ["2001"], "counts": {"2001": 1}})
 
         # A non-decision status is left untouched.
         self.store.rows["2002"]["Status"] = "unavailable"
@@ -439,6 +439,25 @@ class EmailOutreachTests(unittest.TestCase):
             result = json.load(response)
         self.assertEqual(result["newMessages"], 1)
         self.assertEqual(self.store.emails[1]["posting_id"], "2001")
+
+    def test_send_disabled_mode_blocks_sends_but_not_sync(self):
+        # GMAIL_SEND_DISABLED mode: /api/email/send rejects, but scraping
+        # and reply polling keep working through the same transport.
+        self.service.send_disabled = True
+        request = self.request("/api/email/send", json.dumps({
+            "postingId": "2001", "to": "l@example.com", "body": "hi",
+        }).encode("utf-8"))
+        with self.assertRaises(HTTPError) as context:
+            self.opener.open(request)
+        self.assertEqual(context.exception.code, 405)
+        self.assertEqual(self.transport.sent, [])
+        self.assertEqual(self.store.emails, [])
+        self.assertEqual(self.store.rows["2001"]["Status"], "interested")
+
+        # The transport stays configured for polling.
+        self.assertTrue(self.service.is_configured())
+        with self.opener.open(self.request("/api/emails/sync")) as response:
+            self.assertEqual(json.load(response)["ok"], True)
 
     def test_sync_uses_history_path_when_history_id_is_stored(self):
         self.send_outreach()

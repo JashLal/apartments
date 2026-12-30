@@ -61,6 +61,9 @@ services:
       GMAIL_SYNC_QUERY: ${GMAIL_SYNC_QUERY:-}
       # Zillow rental-alert ingestion (docs/zillow.md); 0 disables polling.
       GMAIL_ZILLOW_POLL_SECONDS: ${GMAIL_ZILLOW_POLL_SECONDS:-600}
+      # Local/testing mode: block outreach sends while keeping Gmail
+      # available for Zillow scraping and reply polling.
+      GMAIL_SEND_DISABLED: ${GMAIL_SEND_DISABLED:-}
     ports:
       # Loopback bind by default; the PC's nginx reaches the app over the
       # shared external "frontend" network instead of this published port.

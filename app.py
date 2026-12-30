@@ -21,6 +21,7 @@ import craigslist
 import gmail
 from auth import AuthStoreMixin, AuthService
 from email_service import (
+    EmailSendDisabledError,
     EmailService,
     EmailValidationError,
     UnknownListingError,
@@ -1172,6 +1173,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "Invalid request: " + str(error))
         except gmail.GmailConfigError as error:
             self._send_error_json(503, str(error))
+        except EmailSendDisabledError as error:
+            self._send_error_json(405, str(error))
         except gmail.GmailError as error:
             self.log_error("Gmail send failed: %s", error)
             self._send_error_json(502, "Gmail send failed: " + str(error))
@@ -1387,7 +1390,12 @@ def main():
         print("Gmail outreach: sending as " + transport.from_address, flush=True)
     else:
         print("Gmail outreach disabled: GMAIL_* environment variables not set.", flush=True)
-    emails = EmailService(store, transport, poll_seconds or None)
+    # Local/testing mode: GMAIL_SEND_DISABLED keeps Gmail available for
+    # Zillow scraping and reply polling while blocking any real sends.
+    send_disabled = bool(os.environ.get("GMAIL_SEND_DISABLED", "").strip())
+    if send_disabled:
+        print("Email sending DISABLED (GMAIL_SEND_DISABLED set); scrape/poll only.", flush=True)
+    emails = EmailService(store, transport, poll_seconds or None, send_disabled=send_disabled)
     zillow_poll_seconds = int(os.environ.get("GMAIL_ZILLOW_POLL_SECONDS", "600"))
     zillow = ZillowService(store, transport, zillow_poll_seconds or None)
     craigslist_poll_seconds = int(os.environ.get("CRAIGSLIST_POLL_SECONDS", "0"))

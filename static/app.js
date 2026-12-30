@@ -867,13 +867,13 @@
       btn.textContent = "Send";
       btn.title = emailEnabled()
         ? "Quick send an outreach email to this listing's contact."
-        : "Gmail outreach is not configured.";
+        : emailDisabledReason();
     } else {
       btn.className = "button quick-send-button is-add-email";
       btn.textContent = "+ Email";
       btn.title = emailEnabled()
         ? "No reply email scraped yet — click to paste one and send."
-        : "Gmail outreach is not configured.";
+        : emailDisabledReason();
     }
     btn.setAttribute("aria-label", `Outreach for ${listing.title}`);
     if (!emailEnabled()) btn.disabled = true;
@@ -1786,8 +1786,19 @@
     renderListings();
   }
 
+  function sendDisabled() {
+    return Boolean(state.emailConfig && state.emailConfig.sendDisabled);
+  }
+
   function emailEnabled() {
-    return Boolean(state.emailConfig && state.emailConfig.gmailConfigured);
+    return Boolean(state.emailConfig && state.emailConfig.gmailConfigured)
+      && !sendDisabled();
+  }
+
+  function emailDisabledReason() {
+    return sendDisabled()
+      ? "Email sending is disabled on this instance."
+      : "Gmail outreach is not configured.";
   }
 
   async function loadOutreachStatus() {
@@ -1852,6 +1863,10 @@
       reply.type = "button";
       reply.className = "text-button email-reply-button";
       reply.textContent = "Reply";
+      if (!emailEnabled()) {
+        reply.disabled = true;
+        reply.title = emailDisabledReason();
+      }
       reply.addEventListener("click", () => onReply(email));
       card.append(reply);
     }
@@ -2267,7 +2282,8 @@
         if (control === elements.quickSendSubmit) return;
         control.disabled = sending;
       });
-    elements.quickSendSubmit.disabled = sending || !elements.quickSendTo.value.trim();
+    elements.quickSendSubmit.disabled = sending
+      || !emailEnabled() || !elements.quickSendTo.value.trim();
     elements.quickSendSubmit.querySelector("span").textContent = sending
       ? "Sending…" : "Send email";
   }

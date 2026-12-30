@@ -41,6 +41,10 @@ class EmailValidationError(ValueError):
     """The request payload is not a valid outreach request."""
 
 
+class EmailSendDisabledError(RuntimeError):
+    """Sending is disabled on this instance (GMAIL_SEND_DISABLED set)."""
+
+
 # Placeholder values the scrapers write when a posting doesn't state
 # something; treated as absent when composing outreach.
 MISSING_LISTING_VALUES = {"", "not listed", "n/a", "na", "unknown", "tbd", "-", "—"}
@@ -132,10 +136,11 @@ def _strip_subject_prefix(subject):
 class EmailService:
     """Dashboard-level email operations shared by the HTTP handlers and poller."""
 
-    def __init__(self, store, transport=None, poll_seconds=None):
+    def __init__(self, store, transport=None, poll_seconds=None, send_disabled=False):
         self.store = store
         self.transport = transport
         self.poll_seconds = poll_seconds
+        self.send_disabled = bool(send_disabled)
         self._sync_status = {
             "lastSyncAt": None,
             "lastNewMessages": 0,
@@ -151,6 +156,7 @@ class EmailService:
         return {
             "ok": True,
             "gmailConfigured": self.transport is not None,
+            "sendDisabled": self.send_disabled,
             "fromAddress": self.transport.from_address if self.transport else None,
             "pollSeconds": self.poll_seconds,
             "apartmentsLabel": APARTMENTS_LABEL,
@@ -181,6 +187,11 @@ class EmailService:
         """Validate, send, and record one outreach (or in-thread reply) email."""
         if not isinstance(payload, dict):
             raise EmailValidationError("Expected a JSON object.")
+        if self.send_disabled:
+            raise EmailSendDisabledError(
+                "Sending is disabled on this instance (GMAIL_SEND_DISABLED is set); "
+                "email scraping and reply polling still run."
+            )
         if self.transport is None:
             raise GmailConfigError(
                 "Gmail is not configured. Set the GMAIL_* environment variables."
