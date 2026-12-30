@@ -163,8 +163,12 @@ on demand for testing (log in first).
 - **Zillow ingestion** (optional, `docs/zillow.md`): rental-alert emails
   from any sender at `@mail.zillow.com` — one-listing instant updates and
   multi-listing digests — are parsed into listings with `source=zillow`
-  (every listing in an email is imported); background poll
-  (`GMAIL_ZILLOW_POLL_SECONDS`) or `POST /api/zillow/sync`.
+  (every listing in an email is imported); listings under the scraper's
+  shared 450 sq ft minimum are skipped, and each address is geocoded
+  (Nominatim, cached in MySQL) to fill neighborhood/tier via the same geo
+  boxes the Craigslist scraper uses (`ZILLOW_GEOCODE=0` disables);
+  background poll (`GMAIL_ZILLOW_POLL_SECONDS`) or
+  `POST /api/zillow/sync`.
 - Sort by date added, availability date, or square footage, in either direction.
 - Filter by one or more workflow statuses, source (Craigslist or Zillow), tier, neighborhood, base rent, and total monthly rent. A text search is also included.
 - Per-listing status dropdowns with every workflow status (Pending, Interested, In progress, Unavailable, Uninterested), color-coded to match.
@@ -211,6 +215,7 @@ Everything lives in `.env` (see `.env.example` for annotated placeholders):
 | `GMAIL_OAUTH_CLIENT_ID` / `GMAIL_OAUTH_CLIENT_SECRET` / `GMAIL_OAUTH_REFRESH_TOKEN` / `GMAIL_FROM_ADDRESS` | unset | Gmail outreach + Zillow ingestion disabled without them |
 | `GMAIL_POLL_SECONDS` | `60` | `0` disables reply polling |
 | `GMAIL_ZILLOW_POLL_SECONDS` | `600` | `0` disables Zillow alert polling |
+| `ZILLOW_GEOCODE` | `1` | `0` disables address geocoding for Zillow neighborhood classification |
 | `GMAIL_SYNC_QUERY` | unset | override the inbound fallback search query |
 
 ## Gmail setup

@@ -3,6 +3,7 @@
 import unittest
 from datetime import datetime, timezone
 
+import craigslist
 import gmail
 import zillow
 from zillow import (
@@ -86,6 +87,21 @@ class FakeTransport:
 
     def get_message(self, message_id, headers=None):
         return self.messages[message_id]
+
+
+class FakeGeocoder:
+    """Geocoder test double: address -> (lat, lon) or None; counts calls."""
+
+    def __init__(self, mapping=None, error=None):
+        self.mapping = mapping or {}
+        self.error = error
+        self.calls = []
+
+    def geocode(self, street):
+        self.calls.append(street)
+        if self.error:
+            raise self.error
+        return self.mapping.get(str(street).strip())
 
 
 def _listing_block(price, spec, address, property_id):
@@ -465,6 +481,107 @@ class ZillowServiceTests(unittest.TestCase):
         self.service.sync()
         self.assertEqual(self.transport.searches, [zillow.ZILLOW_SEARCH_QUERY])
         self.assertIn("from:@mail.zillow.com", zillow.ZILLOW_SEARCH_QUERY)
+
+    # -- ingestion-time criteria gate (craigslist.MIN_SQFT) ----------------
+
+    def test_sync_skips_listings_under_min_sqft(self):
+        body = (
+            "digest\n============================================================\n"
+            + _listing_block("4,300", "1 bd | 1 ba | 833 sqft | Pets", "950 Franklin St APT 59", "5Xj398")
+            + "------------------------------------------------------------\n"
+            + _listing_block("2,987", "0 bd | 1 ba | 449 sqft | No pets", "639 Geary St APT 305", "5XjRSd")
+        )
+        self.transport.messages = {"msg-digest": fake_message(body, subject="digest")}
+        result = self.service.sync()
+        self.assertEqual(result["imported"], 1)
+        self.assertEqual(result["skipped_criteria"], 1)
+        self.assertIn("zillow-5Xj398", self.store.rows)
+        self.assertNotIn("zillow-5XjRSd", self.store.rows)
+        # The alert is still done: its skipped listing must not re-process forever.
+        self.assertEqual(
+            self.store.zillow_seen["msg-digest"], "zillow-5Xj398,zillow-5XjRSd"
+        )
+
+    def test_sync_keeps_listing_at_exactly_min_sqft(self):
+        body = _listing_block("4,300", "1 bd | 1 ba | 450 sqft | Pets", "950 Franklin St APT 59", "5Xj398")
+        self.transport.messages = {"msg-1": fake_message(body)}
+        result = self.service.sync()
+        self.assertEqual(result["skipped_criteria"], 0)
+        self.assertEqual(result["imported"], 1)
+        self.assertEqual(self.store.rows["zillow-5Xj398"]["Sq ft"], "450")
+
+    def test_sync_keeps_listing_with_blank_sqft(self):
+        # "-- sqft" in the email: unknown, so it passes — same as the
+        # Craigslist scraper's unknown-area listings.
+        body = _listing_block("4,300", "1 bd | 1 ba | -- sqft | Pets", "950 Franklin St APT 59", "5Xj398")
+        self.transport.messages = {"msg-1": fake_message(body)}
+        result = self.service.sync()
+        self.assertEqual(result["skipped_criteria"], 0)
+        self.assertEqual(result["imported"], 1)
+        self.assertEqual(self.store.rows["zillow-5Xj398"]["Sq ft"], "")
+
+    # -- neighborhood classification via geocoded address ------------------
+
+    def test_sync_classifies_neighborhood_from_geocoded_address(self):
+        coords = (37.7785, -122.4250)  # inside the Hayes Valley geo box
+        self.service.geocoder = FakeGeocoder({"950 Franklin St APT 59": coords})
+        self.transport.messages = {"msg-1": fake_message(REAL_BODY)}
+        result = self.service.sync()
+        self.assertEqual(result["inserted"], 1)
+        expected = craigslist.geo_label(*coords)
+        row = self.store.rows["zillow-5Xj398"]
+        self.assertEqual(row["Neighborhood"], expected[0])
+        self.assertEqual(row["Tier"], expected[1])
+        self.assertEqual(
+            row["Neighborhood confidence"], zillow.GEOCODE_CONFIDENCE
+        )
+
+    def test_sync_marks_in_sf_outside_geo_boxes_as_unranked(self):
+        # 255 King St geocodes to South Beach: inside SF, outside every geo
+        # box — same fallback the Craigslist classifier uses.
+        self.service.geocoder = FakeGeocoder({"950 Franklin St APT 59": (37.7765, -122.3929)})
+        self.transport.messages = {"msg-1": fake_message(REAL_BODY)}
+        self.service.sync()
+        row = self.store.rows["zillow-5Xj398"]
+        self.assertEqual(row["Neighborhood"], "Unranked")
+        self.assertEqual(row["Tier"], "Unranked")
+        self.assertEqual(row["Neighborhood confidence"], zillow.GEOCODE_CONFIDENCE)
+
+    def test_sync_leaves_neighborhood_blank_when_geocode_unresolved(self):
+        self.service.geocoder = FakeGeocoder({})  # every lookup unresolved
+        self.transport.messages = {"msg-1": fake_message(REAL_BODY)}
+        result = self.service.sync()
+        self.assertEqual(result["inserted"], 1)
+        row = self.store.rows["zillow-5Xj398"]
+        self.assertEqual(row.get("Neighborhood", ""), "")
+        self.assertEqual(row.get("Tier", ""), "")
+
+    def test_sync_leaves_neighborhood_blank_when_geocoder_raises(self):
+        self.service.geocoder = FakeGeocoder(error=RuntimeError("geocoder broken"))
+        self.transport.messages = {"msg-1": fake_message(REAL_BODY)}
+        result = self.service.sync()
+        self.assertEqual(result["inserted"], 1)
+        self.assertEqual(self.store.rows["zillow-5Xj398"].get("Neighborhood", ""), "")
+
+    def test_sync_without_geocoder_imports_unclassified(self):
+        self.service.geocoder = None
+        self.transport.messages = {"msg-1": fake_message(REAL_BODY)}
+        self.service.sync()
+        self.assertEqual(self.store.rows["zillow-5Xj398"].get("Neighborhood", ""), "")
+
+    def test_geocoding_dedupes_repeated_alerts_for_one_address(self):
+        geocoder = FakeGeocoder({"950 Franklin St APT 59": (37.7785, -122.4250)})
+        self.service.geocoder = geocoder
+        older = REAL_BODY.replace("$4,300/mo", "$4,100/mo").replace(
+            "$4,300 per month", "$4,100 per month"
+        )
+        self.transport.messages = {
+            "msg-new": fake_message(REAL_BODY, internal_date="1798464316000"),
+            "msg-old": fake_message(older, internal_date="1798000000000"),
+        }
+        self.service.sync()
+        # Both alerts parse, but only the newest row survives to classification.
+        self.assertEqual(geocoder.calls.count("950 Franklin St APT 59"), 1)
 
 
 if __name__ == "__main__":

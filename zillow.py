@@ -17,8 +17,10 @@ their ingestion.
 
 import hashlib
 import re
+import sys
 from urllib.parse import parse_qs, urlsplit
 
+import craigslist
 import gmail
 from gmail import extract_body, get_header, parse_internal_date
 
@@ -35,6 +37,10 @@ ZILLOW_SEEN_POSTING_ID_MAX = 128
 # Gmail's per-minute quota; the remainder is picked up on the next pass.
 MAX_CANDIDATES_PER_SYNC = 50
 ZILLOW_SOURCE = "zillow"
+# Neighborhood classification of a geocoded address reuses the Craigslist
+# geo boxes, but carries its own confidence string so Zillow rows are
+# distinguishable from scraper-classified rows.
+GEOCODE_CONFIDENCE = "Medium (address geocode)"
 
 # Price line: "$4,300/mo" or "$4,341/mo | Total monthly price".
 PRICE_LINE_RE = re.compile(
@@ -55,6 +61,51 @@ CITY_STATE_RE = re.compile(r",\s*[^,]+\s*,\s*[A-Za-z]{2}\s*$")
 PROPERTY_ID_RE = re.compile(r"[A-Za-z0-9]{2,32}")
 # Sender domain of a From header, e.g. "Zillow <updates@mail.zillow.com>".
 SENDER_DOMAIN_RE = re.compile(r"@([a-z0-9.-]+)>?\s*$")
+
+
+def fails_criteria(row):
+    """True when a parsed row fails the ingestion-time hard criteria.
+
+    Mirrors the Craigslist scraper's re-check: a listing is dropped only
+    when its sq ft is *known* to be under MIN_SQFT (blank/"--" passes,
+    matching unknown-area Craigslist listings). Zillow alerts state the
+    spec line reliably, so blank is rare.
+    """
+    sq_ft = str(row.get("Sq ft") or "").strip()
+    return sq_ft.isdigit() and int(sq_ft) < craigslist.MIN_SQFT
+
+
+def classify_row(row, geocoder):
+    """Fill Neighborhood/Tier/confidence on a row from its geocoded address.
+
+    No geocoder or an unusable/unresolved address leaves the fields blank;
+    a resolved address always classifies — geo_label already maps outside-SF
+    points to ("Outside SF", "Excluded"), and a point inside SF but outside
+    every geo box becomes ("Unranked", "Unranked"), matching the Craigslist
+    classifier's fallback. A missing classification must never fail the
+    sync. Never raises.
+    """
+    if geocoder is None:
+        return
+    street = str(row.get("Address") or "").strip()
+    if not street:
+        return
+    try:
+        coords = geocoder.geocode(street)
+    except Exception as error:
+        print(
+            "  [zillow] geocode failed for {}: {}".format(street, error),
+            file=sys.stderr,
+        )
+        return
+    if not coords:
+        return
+    label = craigslist.geo_label(coords[0], coords[1])
+    if label is None:
+        label = ("Unranked", "Unranked", GEOCODE_CONFIDENCE)
+    row["Neighborhood"] = label[0]
+    row["Tier"] = label[1]
+    row["Neighborhood confidence"] = GEOCODE_CONFIDENCE
 
 
 def sender_is_zillow(message):
@@ -304,15 +355,17 @@ def parse_zillow_message(message):
 class ZillowService:
     """Dashboard-level Zillow alert ingestion for the HTTP handler and poller."""
 
-    def __init__(self, store, transport=None, poll_seconds=None):
+    def __init__(self, store, transport=None, poll_seconds=None, geocoder=None):
         self.store = store
         self.transport = transport
         self.poll_seconds = poll_seconds
+        self.geocoder = geocoder
         self._sync_status = {
             "lastSyncAt": None,
             "lastCandidates": 0,
             "lastInserted": 0,
             "lastUpdated": 0,
+            "lastSkippedCriteria": 0,
             "lastError": None,
         }
 
@@ -369,6 +422,24 @@ class ZillowService:
             if kept is None or (row.get("Date added") or "") > (kept[1].get("Date added") or ""):
                 newest[posting_id] = (gmail_message_id, row)
 
+        # Hard criteria gate (same rule as the Craigslist scraper's re-check):
+        # drop listings whose sq ft is known to be under craigslist.MIN_SQFT.
+        # Superseded/sibling alerts are still marked seen below either way.
+        skipped_criteria = 0
+        for posting_id in list(newest):
+            row = newest[posting_id][1]
+            if fails_criteria(row):
+                skipped_criteria += 1
+                print(
+                    "  [zillow] skipped ({} sq ft < {}): {}".format(
+                        row.get("Sq ft"), craigslist.MIN_SQFT, row.get("Address")
+                    ),
+                    file=sys.stderr,
+                )
+                del newest[posting_id]
+                continue
+            classify_row(row, self.geocoder)
+
         inserted = updated = 0
         if newest:
             result = self.store.bulk_upsert([row for _id, row in newest.values()])
@@ -393,6 +464,7 @@ class ZillowService:
             "lastCandidates": len(candidates),
             "lastInserted": inserted,
             "lastUpdated": updated,
+            "lastSkippedCriteria": skipped_criteria,
             "lastError": None,
         })
         return {
@@ -403,5 +475,6 @@ class ZillowService:
             "inserted": inserted,
             "updated": updated,
             "unparsed": unparsed,
+            "skipped_criteria": skipped_criteria,
             "deferred": len(candidates) - processed,
         }

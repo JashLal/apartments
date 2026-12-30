@@ -56,7 +56,8 @@ On success you get JSON like:
 
 ```json
 {"ok": true, "candidates": 4, "processed": 4, "imported": 4,
- "inserted": 4, "updated": 0, "unparsed": 0, "deferred": 0}
+ "inserted": 4, "updated": 0, "unparsed": 0, "skipped_criteria": 0,
+ "deferred": 0}
 ```
 
 - `candidates` — unprocessed Zillow alert emails found (last 30 days, any
@@ -67,6 +68,9 @@ On success you get JSON like:
 - `unparsed` — alerts that did not match the known email template; these are
   skipped and marked seen. If this number grows, Zillow changed the template
   and `zillow.py`'s parser needs updating (compare with `docs/zillow.md`).
+- `skipped_criteria` — listings dropped by the ingestion gate (stated sq ft
+  below the shared 450 sq ft minimum; blank sq ft passes). Their alerts are
+  still marked seen.
 - `deferred` — alerts left for the next pass (each pass fetches at most 50
   messages to respect Gmail quota). If `deferred > 0`, run the sync again
   (or check the background poller will pick them up; it runs every

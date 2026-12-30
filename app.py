@@ -18,6 +18,7 @@ import requests
 
 import auth
 import craigslist
+import geocode
 import gmail
 from auth import AuthStoreMixin, AuthService
 from email_service import (
@@ -133,6 +134,19 @@ CREATE TABLE IF NOT EXISTS zillow_seen (
   `gmail_message_id` VARCHAR(128) NOT NULL PRIMARY KEY,
   `posting_id` VARCHAR(128) NOT NULL DEFAULT '',
   `seen_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""
+
+# Address geocode cache for Zillow neighborhood classification
+# (geocode.py): successes and failures, so a re-alert never re-spends
+# Nominatim quota. Failures older than the retry TTL are re-fetched.
+GEOCODE_CACHE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS geocode_cache (
+  `normalized_address` VARCHAR(255) NOT NULL PRIMARY KEY,
+  `lat` DOUBLE NULL DEFAULT NULL,
+  `lon` DOUBLE NULL DEFAULT NULL,
+  `status` VARCHAR(16) NOT NULL DEFAULT 'failed',
+  `fetched_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+    ON UPDATE CURRENT_TIMESTAMP(6)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""
 
 
@@ -311,6 +325,7 @@ class ApartmentStore(AuthStoreMixin):
                 cursor.execute(EMAIL_STATE_SCHEMA_SQL)
                 cursor.execute(EMAIL_SEEN_SCHEMA_SQL)
                 cursor.execute(ZILLOW_SEEN_SCHEMA_SQL)
+                cursor.execute(GEOCODE_CACHE_SCHEMA_SQL)
                 cursor.execute(auth.USERS_SCHEMA_SQL)
                 cursor.execute(auth.SESSIONS_SCHEMA_SQL)
                 cursor.execute(auth.LOGIN_ATTEMPTS_SCHEMA_SQL)
@@ -865,6 +880,34 @@ class ApartmentStore(AuthStoreMixin):
                     (days,),
                 )
 
+    def get_geocode(self, normalized_address):
+        """Cached geocode row {lat, lon, status, fetched_at} or None.
+
+        `lat`/`lon` are None for failed lookups; freshness/retry policy
+        lives in geocode.Geocoder, which reads `fetched_at`.
+        """
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT `lat`, `lon`, `status`, `fetched_at` "
+                    "FROM geocode_cache WHERE `normalized_address`=%s",
+                    (normalized_address,),
+                )
+                return cursor.fetchone()
+
+    def put_geocode(self, normalized_address, lat, lon, status):
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO geocode_cache "
+                    "(`normalized_address`, `lat`, `lon`, `status`) "
+                    "VALUES (%s, %s, %s, %s) "
+                    "ON DUPLICATE KEY UPDATE `lat`=VALUES(`lat`), "
+                    "`lon`=VALUES(`lon`), `status`=VALUES(`status`), "
+                    "`fetched_at`=CURRENT_TIMESTAMP(6)",
+                    (normalized_address, lat, lon, status),
+                )
+
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -1397,7 +1440,14 @@ def main():
         print("Email sending DISABLED (GMAIL_SEND_DISABLED set); scrape/poll only.", flush=True)
     emails = EmailService(store, transport, poll_seconds or None, send_disabled=send_disabled)
     zillow_poll_seconds = int(os.environ.get("GMAIL_ZILLOW_POLL_SECONDS", "600"))
-    zillow = ZillowService(store, transport, zillow_poll_seconds or None)
+    # Address geocoding for Zillow neighborhood classification (geocode.py);
+    # opt out with ZILLOW_GEOCODE=0 (listings import with a blank neighborhood).
+    zillow_geocoder = None
+    if os.environ.get("ZILLOW_GEOCODE", "1").strip() != "0":
+        zillow_geocoder = geocode.Geocoder(store)
+    zillow = ZillowService(
+        store, transport, zillow_poll_seconds or None, geocoder=zillow_geocoder
+    )
     craigslist_poll_seconds = int(os.environ.get("CRAIGSLIST_POLL_SECONDS", "0"))
     craigslist_service = craigslist.CraigslistService(
         store, craigslist_poll_seconds or None
